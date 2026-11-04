@@ -453,8 +453,23 @@ async function runtimeSearch(){
   ++runtimeVersion;
   const root=runtimeShell('记忆检索','使用 MR-Mem 原生检索与排序；按服务配置可能调用查询向量或模型。');
   if(!nativeReady(root)||!caps.service)return runtimeStatus(root,'尚未连接 MR-Mem 检索服务。');
-  root.innerHTML='<form id="native-find"><label for="native-q">检索记忆</label><input id="native-q" type="search" required><button>检索</button></form><p id="native-state" role="status"></p><div id="native-results"></div>';
-  document.getElementById('native-find').onsubmit=async e=>{e.preventDefault();const v=++runtimeVersion;document.getElementById('native-state').textContent='正在检索…';
+  root.innerHTML='<form id="native-find"><label for="native-q">检索记忆</label><input id="native-q" type="search" required><button>检索</button></form><div id="model-read-controls"></div><div id="model-read-result" aria-live="polite"></div><p id="native-state" role="status"></p><div id="native-results"></div>';
+  if(caps.model_read){
+    document.getElementById('model-read-controls').innerHTML='<button id="model-read">让 Terra 阅读当前问题的证据</button><p class="src">GPT-6.1 Terra · medium · 点击后调用 Codex CLI；读出为模型理解，引用可回查原文。</p>';
+    document.getElementById('model-read').onclick=async e=>{
+      const query=document.getElementById('native-q').value.trim();if(!query)return;
+      const v=++runtimeVersion;const button=e.target;button.disabled=true;
+      const target=document.getElementById('model-read-result');target.innerHTML='<p role="status">Terra 正在读取检索证据…</p>';
+      try{
+        const data=await request('/api/runtime/read',{query});if(v!==runtimeVersion||S.lens!=='native')return;
+        const sources=new Map(data.evidence.map(source=>[source.id,source]));
+        target.innerHTML=`<article class="panel"><h2>模型读出</h2><p class="src">${safe(data.model)} · ${safe(data.reasoning_effort)} · 本次选取 ${data.evidence_count} 条原文证据</p>${data.claims.map(claim=>`<p>${claim.kind==='inference'?'<span class="tag">推断</span> ':''}${safe(claim.text)}</p><div class="actions">${claim.citations.map(id=>{const source=sources.get(id);return `<button data-native-evidence data-raw="1" data-id-native="${safe(source.ref.record_id)}" data-fingerprint="${safe(source.ref.fingerprint)}">${safe(id)} · 查看原文</button>`}).join(' ')}</div>`).join('')}${data.insufficient_evidence?'<p>当前证据不足以完整回答。</p>':''}${data.gaps.length?`<h3>尚未确认</h3><ul>${data.gaps.map(g=>`<li>${safe(g)}</li>`).join('')}</ul>`:''}</article>`;
+        bindNative(target);globalThis.AtlasMotion?.enter(target);
+      }catch(error){if(v===runtimeVersion&&target.isConnected)target.textContent=error.message;}
+      finally{button.disabled=false;}
+    };
+  }
+  document.getElementById('native-find').onsubmit=async e=>{e.preventDefault();const v=++runtimeVersion;document.getElementById('model-read-result').innerHTML='';document.getElementById('native-state').textContent='正在检索…';
     try{const data=await request('/api/runtime/search?q='+encodeURIComponent(document.getElementById('native-q').value));if(v!==runtimeVersion||S.lens!=='native')return;
       document.getElementById('native-state').textContent=`按后端顺序显示 ${data.items.length} 项`;
       const results=document.getElementById('native-results');results.innerHTML=data.items.map(item=>`<article class="panel"><p class="native-readout">${safe(item.text)}</p>${item.memory_ids.map(memoryLink).join(' ')}${item.raw_source?`<button data-native-evidence data-raw="1" data-id-native="${safe(item.raw_source.id)}" data-fingerprint="${safe(item.raw_source.fingerprint)}">查看来源原文 →</button>`:''}${item.memory_ids.length||item.raw_source?'':'<small>原生读出暂无 SB 跳转</small>'}</article>`).join('');bindNative(results);globalThis.AtlasMotion?.enter(results);

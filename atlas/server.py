@@ -96,7 +96,7 @@ class Handler(BaseHTTPRequestHandler):
     do_PUT = do_DELETE = do_PATCH = do_OPTIONS = reject_write
 
 
-def create_server(data_dir, host="127.0.0.1", port=8765, *, backend_factory=AtlasSqliteBackend, digest_dir=None, mrmem_user=None, mrmem_url=None, mrmem_token_env=None, archive_file=None, folio_file=None, state_dir=None, runtime_writes=False):
+def create_server(data_dir, host="127.0.0.1", port=8765, *, backend_factory=AtlasSqliteBackend, digest_dir=None, mrmem_user=None, mrmem_url=None, mrmem_token_env=None, archive_file=None, folio_file=None, state_dir=None, runtime_writes=False, codex_reader=None):
     if host not in ("127.0.0.1", "localhost"):
         raise ValueError("serve binds to loopback only")
     if archive_file:
@@ -114,7 +114,7 @@ def create_server(data_dir, host="127.0.0.1", port=8765, *, backend_factory=Atla
     if archive_file:
         from .full_app import FullApp
         full=FullApp(archive_file,data_dir=data_dir,user_id=mrmem_user,service=search_service,
-                     folio_file=folio_file,state_dir=state_dir,runtime_writes=runtime_writes)
+                     folio_file=folio_file,state_dir=state_dir,runtime_writes=runtime_writes,codex_reader=codex_reader)
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.data_dir = Path(data_dir).resolve()
     server.full_app=full
@@ -127,8 +127,8 @@ def create_server(data_dir, host="127.0.0.1", port=8765, *, backend_factory=Atla
     return server
 
 
-def serve(data_dir, host="127.0.0.1", port=8765, *, digest_dir=None, mrmem_user=None, mrmem_url=None, mrmem_token_env=None, archive_file=None, folio_file=None, state_dir=None, runtime_writes=False):
-    with create_server(data_dir, host, port, digest_dir=digest_dir, mrmem_user=mrmem_user, mrmem_url=mrmem_url, mrmem_token_env=mrmem_token_env, archive_file=archive_file, folio_file=folio_file, state_dir=state_dir, runtime_writes=runtime_writes) as server:
+def serve(data_dir, host="127.0.0.1", port=8765, *, digest_dir=None, mrmem_user=None, mrmem_url=None, mrmem_token_env=None, archive_file=None, folio_file=None, state_dir=None, runtime_writes=False, codex_reader=None):
+    with create_server(data_dir, host, port, digest_dir=digest_dir, mrmem_user=mrmem_user, mrmem_url=mrmem_url, mrmem_token_env=mrmem_token_env, archive_file=archive_file, folio_file=folio_file, state_dir=state_dir, runtime_writes=runtime_writes,codex_reader=codex_reader) as server:
         print(f"ATLAS: http://127.0.0.1:{server.server_port}", flush=True)
         try:
             server.serve_forever()

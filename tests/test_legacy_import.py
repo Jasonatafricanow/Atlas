@@ -1,3 +1,5 @@
+import subprocess
+import sys
 import hashlib
 import importlib.util
 import json
@@ -36,3 +38,9 @@ class LegacyImportTests(unittest.TestCase):
             self.assertEqual(rows[0]['source_kind'],'legacy_quote_extract')
             self.assertEqual(reader.catalog({})['total'],1)
             with self.assertRaises(ValueError):run(source,root/'native','fiction-user')
+            result=subprocess.run([sys.executable,'-B','examples/recompile_native_codex.py','--source',str(root/'native'),'--out',str(root/'rebuilt'),'--user-id','fiction-user','--prepare-only'],capture_output=True,text=True,encoding='utf8')
+            self.assertEqual(result.returncode,0,result.stderr)
+            progress=json.loads((root/'rebuilt'/'recompile-progress.json').read_text(encoding='utf8'))
+            self.assertEqual(progress['status'],'prepared')
+            self.assertEqual(progress['cli_responses_cached'],0)
+            self.assertEqual(progress['total_sources'],3)

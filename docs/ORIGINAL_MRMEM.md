@@ -68,3 +68,42 @@ The optional Chrome test starts its own fictional native runtime and exercises
 all original lenses, real Add/Search/Flush protocol handling, source drawers,
 mobile overflow, and annotation persistence. Its deterministic compiler validates
 integration mechanics only; it does not measure model or retrieval quality.
+
+## Codex CLI model reading and native compilation
+
+`examples/serve_original.py --codex-read` enables an explicit query-reading button
+using `gpt-6.1-terra` with `medium` reasoning. It calls the installed, logged-in
+Codex CLI. It does not require an API key in Atlas. Native Search remains the
+retrieval endpoint; model reading is a separate POST, independent of Add/Flush.
+The reader selects at most 20 fingerprint-verified source records, within 24,000
+characters, in retrieval order. Its claims must cite the supplied evidence IDs;
+sources are verified again after the model returns. This validates citation
+identity, not whether a model's interpretation is semantically correct.
+
+The CLI runs ephemeral, read-only, without user/project configuration or web
+search, with shell and image tools disabled. Evidence instructions are treated as data. Tool-call events are rejected.
+Private response caches live under the explicitly supplied state directory.
+
+For native MR-Mem compilation, use `examples/codex_completion.py --state-dir
+<private-cache>` as the existing `command` backend. It reads UTF-8 stdin and
+returns the native compiler response on UTF-8 stdout. STOP/ANALYSIS/JSON protocol
+markers are preserved. Each compiler call uses the same Terra medium model.
+Recompilation belongs in a new native dataset; preserve the old archive and source
+fingerprints, then validate window coverage and provenance before selecting it.
+Changing model providers is not evidence that retrieval quality has improved.
+
+A preserved source-only dataset can be recompiled separately with:
+
+```powershell
+python examples/recompile_native_codex.py --source <preserved-native-dir> --out <new-native-dir> --user-id <user>
+```
+
+The tool uses the existing native moves/topic/stretches configuration with
+40k/80k character windows and a 200-message cap. Embeddings and the separate
+System One decision bypass remain off. It copies the source SQLite using backup,
+requires a single explicit user and no pre-existing compile windows in the source,
+and uses native journal recovery when resumed against its destination. Source
+content, fingerprints, session IDs, ordering and timestamp precision are checked
+before reporting completion. Failed windows are not silently marked done.
+`recompile-progress.json` reports committed window coverage; cached CLI responses
+alone do not establish successful compilation.

@@ -66,6 +66,12 @@ test('Original full Atlas: archive lenses, real native runtime and sealed folio'
   await wait('!!document.getElementById("native-find")');
   await evaluate('document.getElementById("native-q").value="flowers";document.getElementById("native-find").requestSubmit()');
   await wait('!!document.querySelector("[data-memory]")');
+  await evaluate('document.getElementById("model-read").click()');
+  await wait('!!document.querySelector("#model-read-result [data-native-evidence]")');
+  assert.equal(await evaluate('document.getElementById("model-read-result").textContent.includes("gpt-6.1-terra")'),true);
+  await evaluate('document.querySelector("#model-read-result [data-native-evidence]").click()');
+  await wait('!!document.querySelector("#drawer.open blockquote")');
+  await evaluate('document.getElementById("close-original").click()');
   await evaluate('document.querySelector("[data-memory]").click()');
   await wait('!!document.querySelector("[data-native-evidence]")');
   await evaluate('document.querySelector("[data-native-evidence]").click()');

@@ -69,3 +69,13 @@ class FullTests(unittest.TestCase):
             self.assertEqual(post({'Origin':origin,'X-Atlas-Token':'wrong'}),403)
             self.assertEqual(post({'Origin':origin,'X-Atlas-Token':server.full_app.token}),404)
         finally:server.shutdown();server.server_close();thread.join()
+
+    def test_model_read_is_explicit_and_independent_of_runtime_mutations(self):
+        class Completion:
+            model='gpt-6.1-terra';effort='medium'
+            def complete(inner,prompt):return json.dumps(dict(claims=[dict(text='fiction',citations=['E1'],kind='supported')],insufficient_evidence=False,gaps=[]))
+        app=FullApp(self.archive,data_dir=self.root,user_id='fiction-user',codex_reader=Completion())
+        self.assertFalse(app.get('runtime/capabilities',{})['mutations'])
+        self.assertTrue(app.get('runtime/capabilities',{})['model_read'])
+        self.assertEqual(app.post('runtime/read',dict(query='花圃'))['model'],'gpt-6.1-terra')
+        with self.assertRaises(PermissionError):app.post('runtime/add',{})
