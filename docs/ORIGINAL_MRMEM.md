@@ -33,8 +33,8 @@ python examples/import_legacy_archive.py --archive-file <archive.json> --out-dir
 python examples/serve_original.py --archive-file <archive.json> --folio-file <folio.json> --data-dir <new-native-dir> --state-dir <sidecar-dir> --user-id <user>
 ```
 
-The destination must not exist. Import verifies the full archive chain, excludes
-sensitive quote rows, preserves ordering and session grouping, and imports only
+The destination must not exist. Import verifies the full archive chain, retains
+sensitive quote rows with display labels, preserves ordering and session grouping, and imports only
 existing insight cards as explicitly labeled historical projections. A source
 record is a **verified historical quote extract**, not an entire original chat
 message. Day-only source precision remains day-only. `known_at` records the
@@ -107,3 +107,18 @@ sequence numbers. The old source dataset is unchanged. Use the generated
 messages and flushes their tail after 30 seconds of inactivity. Historical data
 remains searchable while new messages are compiled. Changing model providers is
 not evidence that retrieval quality has improved.
+
+
+## Private content policy
+
+Private content remains stored and model-readable. A `sensitive` label controls
+UI display only; it does not filter compilation or model-reading inputs.
+Source labels propagate to SBs, segments, graph nodes and cited model claims.
+The display toggle hides those texts by default. This is a presentation feature,
+not an access-control or perfect semantic privacy classifier.
+
+Mechanical credential checks remain separate. Credential-bearing Add requests
+and model questions are rejected; credential-bearing evidence is not sent to the
+reader. Legacy imports retain private excerpts while blocking credential-bearing
+records. Existing historical privacy exclusions are not silently reconstructed;
+new backfill selection must record its policy and source date range.

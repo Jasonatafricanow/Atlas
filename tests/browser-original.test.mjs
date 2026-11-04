@@ -79,6 +79,17 @@ test('Original full Atlas: archive lenses, real native runtime and sealed folio'
   await screenshot('original-native-evidence');
   await evaluate('document.getElementById("close-original").click()');
   assert.equal(await evaluate('document.getElementById("dbody").innerHTML'),'');
+  await evaluate('document.querySelector("[data-l=native]").click()');
+  await wait('!!document.getElementById("model-read")');
+  await evaluate('document.getElementById("native-q").value="private";document.getElementById("model-read").click()');
+  await wait('document.getElementById("model-read-result").textContent.includes("部分模型读出")');
+  assert.equal(await evaluate('document.getElementById("model-read-result").textContent.includes("fiction-private-claim")'),false);
+  await evaluate('document.getElementById("priv").checked=true;document.getElementById("priv").dispatchEvent(new Event("change"))');
+  await wait('document.getElementById("native-q")?.value===""');
+  await evaluate('document.getElementById("native-q").value="private";document.getElementById("model-read").click()');
+  await wait('document.getElementById("model-read-result").textContent.includes("fiction-private-claim")');
+  await evaluate('document.getElementById("priv").checked=false;document.getElementById("priv").dispatchEvent(new Event("change"))');
+  await wait('document.getElementById("native-q")?.value===""');
   await evaluate('document.querySelector("[data-l=evolution]").click()');
   await wait('document.getElementById("runtime-body").textContent.includes("成熟段")');
   await evaluate('document.querySelector("[data-l=sources]").click()');

@@ -1,4 +1,4 @@
-import argparse,json,hashlib,threading,sys
+import argparse,json,hashlib,threading,sys,sqlite3
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
 from pathlib import Path
@@ -28,10 +28,15 @@ cfg=RuntimeConfig(data_dir=base/'native',compiler={'type':'command','argv':['unu
 host=RuntimeHost(lambda:MemoryRuntime(cfg,compiler=SemanticCompiler(DemoCompiler(),schema='tree')))
 backend=build_server(cfg,host);threading.Thread(target=backend.serve_forever,daemon=True).start()
 host.add(dict(request_id='fiction-request',user_id='fiction-user',session_id='fiction-session',messages=[dict(role='user',content='Fictional garden has blue flowers.',timestamp=1704067200000)]));host.flush('fiction-user')
+host.add(dict(request_id='fiction-private',user_id='fiction-user',session_id='fiction-private-session',messages=[dict(role='user',content='Fictional private observation.',timestamp=1704153600000)]));host.flush('fiction-user')
+with sqlite3.connect(base/'native'/'aml_source.sqlite') as display_db:
+    display_db.execute('CREATE TABLE atlas_source_precision(record_id TEXT PRIMARY KEY,sensitive INTEGER)')
+    display_db.execute("INSERT INTO atlas_source_precision VALUES('fiction-private:0',1)")
+display_db.close()
 class FakeReading:
     model='gpt-6.1-terra';effort='medium'
     def complete(self,prompt):
-        return json.dumps(dict(claims=[dict(text='虚构花圃的原文证据。',citations=['E1'],kind='supported')],insufficient_evidence=False,gaps=[]))
+        return json.dumps(dict(claims=[dict(text='fiction-private-claim' if '"question": "private"' in prompt else '虚构花圃的原文证据。',citations=['E1'],kind='supported')],insufficient_evidence=False,gaps=[]))
 ui=create_server(base/'native',port=0,mrmem_user='fiction-user',mrmem_url=f'http://127.0.0.1:{backend.server_port}',archive_file=base/'archive.json',folio_file=base/'folio.json',state_dir=base/'state',runtime_writes=True,codex_reader=FakeReading())
 (base/'ready.json').write_text(json.dumps(dict(ui=f'http://127.0.0.1:{ui.server_port}',native=f'http://127.0.0.1:{backend.server_port}')),encoding='utf-8')
 print('SYNTHETIC FULL APP READY',flush=True)

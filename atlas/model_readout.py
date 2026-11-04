@@ -9,15 +9,18 @@ class ModelReadout:
     def read(self,query):
         if not isinstance(query,str) or not query.strip() or len(query)>4096:
             raise ValueError('a query of 1 to 4096 characters is required')
+        from .tasks.guard import redact,FilterCounter
+        if redact(query,FilterCounter())!=query:raise ValueError('query contains credentials')
         found=self.reader.search({'q':query});evidence=[];seen=set();characters=0
         def add(reference):
             nonlocal characters
             if reference['id'] in seen or len(evidence)>=20:return
             source=self.reader.raw_evidence(reference)
+            if redact(source['quote'],FilterCounter())!=source['quote']:return
             if characters+len(source['quote'])>24000:return
             characters+=len(source['quote']);seen.add(reference['id'])
             evidence.append(dict(id='E'+str(len(evidence)+1),text=source['quote'],role=source['role'],
-                time=source['ts'],time_precision=source.get('time_precision'),source_kind=source.get('source_kind'),ref=source['ref']))
+                time=source['ts'],time_precision=source.get('time_precision'),source_kind=source.get('source_kind'),sensitive=source.get('sensitive',False),ref=source['ref']))
         for item in found['items']:
             if item.get('raw_source'):add(item['raw_source'])
             for identifier in item.get('memory_ids',[]):
@@ -49,5 +52,7 @@ class ModelReadout:
         if any(not isinstance(g,str) for g in answer['gaps']):raise OSError('invalid evidence gaps')
         if not answer['claims'] and not answer['insufficient_evidence']:raise OSError('empty supported readout')
         # Fingerprints are checked again after the potentially slow model invocation.
+        for claim in answer['claims']:
+            claim['sensitive']=any(e['sensitive'] for e in evidence if e['id'] in claim['citations'])
         for source in evidence:self.reader.raw_evidence(dict(id=source['ref']['record_id'],fingerprint=source['ref']['fingerprint']))
-        return dict(base,claims=answer['claims'],insufficient_evidence=answer['insufficient_evidence'],gaps=answer['gaps'])
+        return dict(base,claims=answer['claims'],insufficient_evidence=answer['insufficient_evidence'],gaps=answer['gaps'],gaps_sensitive=any(e['sensitive'] for e in evidence))

@@ -79,3 +79,9 @@ class FullTests(unittest.TestCase):
         self.assertTrue(app.get('runtime/capabilities',{})['model_read'])
         self.assertEqual(app.post('runtime/read',dict(query='花圃'))['model'],'gpt-6.1-terra')
         with self.assertRaises(PermissionError):app.post('runtime/add',{})
+
+    def test_credentials_rejected_before_native_add(self):
+        class Service:
+            def call(inner,*args):raise AssertionError('credential reached native service')
+        app=FullApp(self.archive,data_dir=self.root,user_id='fiction-user',service=Service(),runtime_writes=True)
+        with self.assertRaises(ValueError):app.post('runtime/add',dict(messages=[dict(content='password=fictional_secret')]))

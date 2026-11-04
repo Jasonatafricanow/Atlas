@@ -52,6 +52,10 @@ class FullApp:
         if not self.runtime_writes or not self.service:
             raise PermissionError('runtime mutations disabled')
         if route=='runtime/add':
+            from .tasks.guard import redact,FilterCounter
+            for message in payload.get('messages',[]):
+                text=message.get('content') if isinstance(message,dict) else None
+                if isinstance(text,str) and redact(text,FilterCounter())!=text:raise ValueError('message contains credentials')
             # The browser cannot switch the configured user scope.
             return self.service.call('add',dict(payload,user_id=self.user_id))
         if route=='runtime/flush':

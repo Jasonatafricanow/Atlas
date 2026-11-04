@@ -17,7 +17,7 @@ class LegacyImportTests(unittest.TestCase):
             for i,(chat,clock) in enumerate([('fictional garden',''),('fictional rain','10:20'),('fictional garden','')]):
                 text=f'fictional garden record {i}'
                 current=hashlib.sha256((previous+'|2024-01-01|'+chat+'|'+text).encode()).hexdigest()
-                quotes.append(dict(id=i,q=text,date='2024-01-01',tm=clock,chat=chat,h=current,s=False));previous=current
+                quotes.append(dict(id=i,q=text,date='2024-01-01',tm=clock,chat=chat,h=current,s=(i==2)));previous=current
             source=root/'archive.json'
             source.write_text(json.dumps(dict(meta={},quotes=quotes,ins=dict(cards=[dict(ids=[0,2],title='fictional insight',body='fictional projection')]))),encoding='utf-8')
             before=source.read_bytes()
@@ -34,6 +34,9 @@ class LegacyImportTests(unittest.TestCase):
             self.assertEqual(rows[0]['time_precision'],'day')
             self.assertEqual(rows[1]['time_precision'],'minute')
             self.assertEqual(rows[0]['source_kind'],'legacy_quote_extract')
+            self.assertTrue(rows[2]['sensitive'])
+            self.assertEqual(report['retained_sensitive'],1)
+            self.assertEqual(report['excluded_sensitive'],0)
             self.assertEqual(reader.catalog({})['total'],1)
             with self.assertRaises(ValueError):run(source,root/'native','fiction-user')
             from examples.prepare_incremental_codex import prepare

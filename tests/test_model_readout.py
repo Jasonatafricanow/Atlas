@@ -71,3 +71,18 @@ class ModelReadTests(unittest.TestCase):
             return subprocess.CompletedProcess(args,0,'','')
         with patch('atlas.codex_cli.shutil.which',return_value='codex'),patch('atlas.codex_cli.subprocess.run',side_effect=run):
             self.assertTrue(CodexCli(self.root/'native-cache').complete('fictional native protocol').endswith('STOP: 1'))
+
+    def test_private_evidence_is_model_readable_and_labels_claims(self):
+        with closing(sqlite3.connect(self.root/'aml_source.sqlite')) as db:
+            db.execute('CREATE TABLE atlas_source_precision(record_id,sensitive)')
+            db.execute("INSERT INTO atlas_source_precision VALUES('r',1)");db.commit()
+        result=self.readout.read('fiction')
+        self.assertEqual(self.completion.calls,1)
+        self.assertTrue(result['evidence'][0]['sensitive'])
+        self.assertTrue(result['claims'][0]['sensitive'])
+        self.assertTrue(result['gaps_sensitive'])
+        self.assertTrue(self.reader.search({'q':'fiction'})['items'][0]['sensitive'])
+
+    def test_credentials_never_reach_model(self):
+        with self.assertRaises(ValueError):self.readout.read('password=fictional_secret')
+        self.assertEqual(self.completion.calls,0)

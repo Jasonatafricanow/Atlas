@@ -15,25 +15,28 @@ class MrMemFull(MrMemReader):
 
     def item(self, memory):
         result=super().item(memory)
-        dates=[]
+        dates=[];sensitive=False
         for ref in memory['provenance'].get('source_refs',[]):
-            meta=self.precision(ref['record_id'])
+            meta=self.precision(ref['record_id']);sensitive=sensitive or bool(meta.get('sensitive'))
             if meta.get('precision')=='day': dates.append(meta['source_date'])
             elif result['ts']: dates.append(result['ts'])
         if dates: result['ts']=min(dates)
+        result['sensitive']=sensitive
         return result
 
     def evidence(self, params):
         result=super().evidence(params)
         meta=self.precision(result['ref']['record_id'])
         if meta.get('precision')=='day': result['ts']=meta['source_date']
-        result.update(source_kind=meta.get('source_kind'),time_precision=meta.get('precision'))
+        result.update(source_kind=meta.get('source_kind'),time_precision=meta.get('precision'),sensitive=bool(meta.get('sensitive')))
         return result
 
     def search(self, params):
         result=super().search(params)
         if result.get('search_mode')=='mrmem_runtime':
+            memories=self.memories()
             for item in result['items']:
+                item['sensitive']=any(self.item(memories[mid]).get('sensitive',False) for mid in item.get('memory_ids',[]) if mid in memories)
                 if not item['id'].startswith('raw:'): continue
                 record=item['id'][4:]
                 with closing(self.connect('aml_source.sqlite')) as db:
@@ -42,7 +45,7 @@ class MrMemFull(MrMemReader):
                 try: evidence=self.raw_evidence(dict(id=record,fingerprint=row['fingerprint']))
                 except (KeyError,ValueError): continue
                 item['raw_source']=dict(id=record,fingerprint=row['fingerprint'])
-                item['ts']=evidence['ts']
+                item['ts']=evidence['ts'];item['sensitive']=item['sensitive'] or evidence.get('sensitive',False)
         return result
 
     def catalog(self, params):
@@ -83,7 +86,7 @@ class MrMemFull(MrMemReader):
         items=[]
         for r in rows:
             meta=self.precision(r['record_id'])
-            items.append(dict(id=r['record_id'],session_id=r['session_id'],session_display_name=meta.get('session_display_name'),role=r['role'],ts=meta['source_date'] if meta.get('precision')=='day' else r['occurred_at'] if r['time_given'] else None,fingerprint=r['fingerprint'],position=r['seq'],time_precision=meta.get('precision'),source_kind=meta.get('source_kind')))
+            items.append(dict(id=r['record_id'],session_id=r['session_id'],session_display_name=meta.get('session_display_name'),role=r['role'],ts=meta['source_date'] if meta.get('precision')=='day' else r['occurred_at'] if r['time_given'] else None,fingerprint=r['fingerprint'],position=r['seq'],time_precision=meta.get('precision'),source_kind=meta.get('source_kind'),sensitive=bool(meta.get('sensitive'))))
         return dict(items=items,total=total,offset=offset,limit=limit)
 
     def raw_evidence(self, params):
@@ -93,7 +96,7 @@ class MrMemFull(MrMemReader):
         ref=dict(source_namespace='aml',session_id=row['session_id'],record_id=params['id'],fingerprint=params['fingerprint'])
         source=self.source(ref)
         meta=self.precision(params['id'])
-        return dict(ref=ref,quote=source['content'],role=source['role'],ts=meta['source_date'] if meta.get('precision')=='day' else source['occurred_at'] if source['time_given'] else None,verification='source_fingerprint_matched',source_kind=meta.get('source_kind'),time_precision=meta.get('precision'))
+        return dict(ref=ref,quote=source['content'],role=source['role'],ts=meta['source_date'] if meta.get('precision')=='day' else source['occurred_at'] if source['time_given'] else None,verification='source_fingerprint_matched',source_kind=meta.get('source_kind'),time_precision=meta.get('precision'),sensitive=bool(meta.get('sensitive')))
 
     def graph(self, params):
         with closing(self.connect('memory.sqlite')) as db:
@@ -118,7 +121,7 @@ class MrMemFull(MrMemReader):
             for n in db.execute('SELECT n.node_id,n.line_id,n.block_id,s.state_id,s.knowledge_at FROM line_nodes n JOIN line_node_states s ON s.node_id=n.node_id WHERE EXISTS (SELECT 1 FROM line_node_memberships m WHERE m.node_id=n.node_id AND m.retired_at IS NULL) ORDER BY s.knowledge_at'):
                 if n['state_id'] in scoped:
                     memory=scoped[n['state_id']]
-                    nodes.append(dict(id=n['node_id'],line_id=n['line_id'],block_id=n['block_id'],memory_id=n['state_id'],known_at=n['knowledge_at'],text=memory['content'],lifecycle=memory['lifecycle'],evidence_complete=n['state_id'] in valid))
+                    nodes.append(dict(id=n['node_id'],line_id=n['line_id'],block_id=n['block_id'],memory_id=n['state_id'],known_at=n['knowledge_at'],text=memory['content'],lifecycle=memory['lifecycle'],evidence_complete=n['state_id'] in valid,sensitive=any(bool(self.precision(ref['record_id']).get('sensitive')) for ref in memory['provenance'].get('source_refs',[]))))
             nodes=list({n['id']:n for n in nodes}.values()); ids={n['id'] for n in nodes}
             edges=[dict(r) for r in db.execute('SELECT e.line_id,e.parent_node_id,e.child_node_id,e.kind FROM line_edges e WHERE EXISTS (SELECT 1 FROM line_edge_revisions r WHERE r.line_id=e.line_id AND r.parent_node_id=e.parent_node_id AND r.child_node_id=e.child_node_id AND r.retired_at IS NULL)')
                    if r['parent_node_id'] in ids and r['child_node_id'] in ids]
@@ -129,10 +132,18 @@ class MrMemFull(MrMemReader):
                 settled=[dict(r) for r in db.execute('SELECT memory_id,settled_at,by_memory_id FROM settled') if r['memory_id'] in valid and r['by_memory_id'] in valid]
         return dict(available=True,lines=sorted({n['line_id'] for n in nodes}),nodes=nodes,edges=edges,tense=tense,settled=settled)
 
+    def overview(self,params):
+        result=super().overview(params);memories=self.memories()
+        for segment in result['segments']:
+            segment['sensitive']=any(self.item(memories[mid]).get('sensitive',False) for mid in segment['member_ids'])
+        return result
+
     def products(self, params):
-        valid=set()
+        valid=set();private=set()
         for memory in self.memories().values():
-            try: self.item(memory);valid.add(memory['memory_id'])
+            try:
+                item=self.item(memory);valid.add(memory['memory_id'])
+                if item.get('sensitive'):private.add(memory['memory_id'])
             except (ValueError,KeyError): pass
         result={}
         with closing(self.connect('memory.sqlite')) as db:
@@ -144,4 +155,8 @@ class MrMemFull(MrMemReader):
                 else:
                     rows=[json.loads(r[0]) for r in db.execute('SELECT payload FROM '+table)]
                     result[table]=[r for r in rows if ((r.get('scope',{}).get('user_id')==self.user_id and set(r.get('origin_memory_ids',[])+r.get('current_support_ids',[])) <= valid) if table=='memory_threads' else r.get('memory_id') in valid)]
+        for rows in result.values():
+            for row in rows:
+                ids=[row.get(k) for k in ('memory_id','from_memory_id','to_memory_id')]+row.get('origin_memory_ids',[])+row.get('current_support_ids',[])
+                row['sensitive']=any(mid in private for mid in ids)
         return result

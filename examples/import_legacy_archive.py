@@ -21,7 +21,8 @@ def run(archive_file, destination, user_id):
     if not archive.verify()['valid']: raise ValueError('legacy chain invalid')
     destination=Path(destination)
     if destination.exists(): raise ValueError('destination already exists; refusing overwrite')
-    data=archive.read(); rows=[r for r in data['quotes'] if not r.get('s')]
+    from atlas.tasks.guard import redact,FilterCounter
+    data=archive.read(); rows=[r for r in data['quotes'] if redact(archive.text(r),FilterCounter())==archive.text(r)]
     source_hash=hashlib.sha256(Path(archive_file).read_bytes()).hexdigest()
     request_id='legacy-'+source_hash[:20]
     messages=[]
@@ -35,7 +36,7 @@ def run(archive_file, destination, user_id):
     imported=0; skipped=0
     try:
         now=datetime.now(UTC)
-        source._conn.execute('CREATE TABLE atlas_source_precision(record_id TEXT PRIMARY KEY, source_date TEXT NOT NULL, precision TEXT NOT NULL, legacy_id INTEGER NOT NULL, session_display_name TEXT NOT NULL, source_kind TEXT NOT NULL)')
+        source._conn.execute('CREATE TABLE atlas_source_precision(record_id TEXT PRIMARY KEY, source_date TEXT NOT NULL, precision TEXT NOT NULL, legacy_id INTEGER NOT NULL, session_display_name TEXT NOT NULL, source_kind TEXT NOT NULL, sensitive INTEGER NOT NULL DEFAULT 0)')
         source._conn.commit()
         by_id={}
         for i,row in enumerate(rows):
@@ -45,7 +46,7 @@ def run(archive_file, destination, user_id):
             source.put_request(dict(request_id=rid,user_id=user_id,session_id=session,messages=[messages[i]]),received_at=now)
             record=rid+':0'
             precision='minute' if row.get('tm') else 'day'
-            source._conn.execute('INSERT INTO atlas_source_precision VALUES(?,?,?,?,?,?)',(record,row['date'],precision,row['id'],row['chat'],'legacy_quote_extract'))
+            source._conn.execute('INSERT INTO atlas_source_precision VALUES(?,?,?,?,?,?,?)',(record,row['date'],precision,row['id'],row['chat'],'legacy_quote_extract',int(bool(row.get('s')))))
             if precision=='day': source._conn.execute('UPDATE messages SET time_given=0 WHERE record_id=?',(record,))
             source._conn.commit()
             by_id[row['id']]=source.request_messages(rid)[0]
@@ -66,7 +67,7 @@ def run(archive_file, destination, user_id):
     finally:
         core.close();source.close()
     report=dict(source_archive_sha256=source_hash,user_id=user_id,raw_sources=len(rows),sessions=len({r['chat'] for r in rows}),source_kind='legacy_quote_extract',
-                excluded_sensitive=len(data['quotes'])-len(rows),preserved_projections=imported,
+                excluded_sensitive=0,retained_sensitive=sum(bool(r.get('s')) for r in rows),credential_messages_blocked=len(data['quotes'])-len(rows),preserved_projections=imported,
                 skipped_projections=skipped,model_calls=0,inferred_lines=0,inferred_threads=0,
                 original_sources_modified=False,known_at_semantics='native import commit time; historical compile time is unknown')
     (destination/'import-report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
