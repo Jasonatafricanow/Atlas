@@ -88,22 +88,22 @@ For native MR-Mem compilation, use `examples/codex_completion.py --state-dir
 <private-cache>` as the existing `command` backend. It reads UTF-8 stdin and
 returns the native compiler response on UTF-8 stdout. STOP/ANALYSIS/JSON protocol
 markers are preserved. Each compiler call uses the same Terra medium model.
-Recompilation belongs in a new native dataset; preserve the old archive and source
-fingerprints, then validate window coverage and provenance before selecting it.
-Changing model providers is not evidence that retrieval quality has improved.
+Existing history and its projections are retained. New additions use the same
+Terra medium native compiler; historical records are not recompiled.
 
-A preserved source-only dataset can be recompiled separately with:
+Prepare a separate incremental-ready dataset without making model calls:
 
 ```powershell
-python examples/recompile_native_codex.py --source <preserved-native-dir> --out <new-native-dir> --user-id <user>
+python examples/prepare_incremental_codex.py --source <preserved-native-dir> --out <incremental-native-dir> --user-id <user>
 ```
 
-The tool uses the existing native moves/topic/stretches configuration with
-40k/80k character windows and a 200-message cap. Embeddings and the separate
-System One decision bypass remain off. It copies the source SQLite using backup,
-requires a single explicit user and no pre-existing compile windows in the source,
-and uses native journal recovery when resumed against its destination. Source
-content, fingerprints, session IDs, ordering and timestamp precision are checked
-before reporting completion. Failed windows are not silently marked done.
-`recompile-progress.json` reports committed window coverage; cached CLI responses
-alone do not establish successful compilation.
+Preparation backs up the existing SQLite stores and records an explicit
+`preserved_history_baseline` high-water mark, labeled as a preserved import with
+zero model calls. It does not claim a new historical compilation and creates no
+new SBs. Native pending-window selection then considers only subsequent source
+sequence numbers. The old source dataset is unchanged. Use the generated
+`runtime.incremental.json` with `serve_original.py --runtime-config`, plus
+`--codex-read --runtime-writes`. The native background compiler processes new
+messages and flushes their tail after 30 seconds of inactivity. Historical data
+remains searchable while new messages are compiled. Changing model providers is
+not evidence that retrieval quality has improved.

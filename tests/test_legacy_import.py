@@ -1,5 +1,3 @@
-import subprocess
-import sys
 import hashlib
 import importlib.util
 import json
@@ -38,9 +36,20 @@ class LegacyImportTests(unittest.TestCase):
             self.assertEqual(rows[0]['source_kind'],'legacy_quote_extract')
             self.assertEqual(reader.catalog({})['total'],1)
             with self.assertRaises(ValueError):run(source,root/'native','fiction-user')
-            result=subprocess.run([sys.executable,'-B','examples/recompile_native_codex.py','--source',str(root/'native'),'--out',str(root/'rebuilt'),'--user-id','fiction-user','--prepare-only'],capture_output=True,text=True,encoding='utf8')
-            self.assertEqual(result.returncode,0,result.stderr)
-            progress=json.loads((root/'rebuilt'/'recompile-progress.json').read_text(encoding='utf8'))
-            self.assertEqual(progress['status'],'prepared')
-            self.assertEqual(progress['cli_responses_cached'],0)
-            self.assertEqual(progress['total_sources'],3)
+            from examples.prepare_incremental_codex import prepare
+            report=prepare(root/'native',root/'incremental','fiction-user')
+            self.assertEqual(report['historical_model_calls'],0)
+            self.assertEqual(report['history_high_watermark'],3)
+            from mr_mem_aml.config import RuntimeConfig
+            from mr_mem_aml.runtime import MemoryRuntime
+            runtime=MemoryRuntime(RuntimeConfig.load(root/'incremental'/'runtime.incremental.json'))
+            try:
+                self.assertEqual(runtime.source.pending_size('fiction-user'),(0,0))
+                self.assertIsNone(runtime._window_job('fiction-user',final=True))
+                runtime.prepare_add(dict(request_id='new-fiction',user_id='fiction-user',session_id='fictional garden',messages=[dict(role='user',content='fictional new garden observation')]))
+                job=runtime._window_job('fiction-user',final=True)
+                self.assertEqual(len(job.messages),1)
+                self.assertEqual(job.messages[0].content,'fictional new garden observation')
+                self.assertFalse((root/'incremental'/'incremental-codex-cache').exists())
+                self.assertEqual(MrMemFull(root/'incremental','fiction-user').catalog({})['total'],1)
+            finally:runtime.close()
