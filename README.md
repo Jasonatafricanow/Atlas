@@ -7,7 +7,9 @@ Search uses the running MR-Mem service's native retrieval and ranking, with sour
 details, stored segment versions and verified whole-message evidence.
 
 A **data-free** framework for turning a personal text corpus into browsable "lenses"
-(judgment lines, timelines, correctable claim lists...). This repository contains
+(judgment lines, timelines, correctable claim lists...). Every extracted record keeps
+a verified pointer back to the source text, and names must actually appear in the
+lines they cite ([evidence grounding](#evidence-grounding-and-speaker-attribution)). This repository contains
 **no personal data and no default data paths**. Your corpus, private adapters,
 private lenses and corrections live in a separate directory/repo you point to.
 
@@ -148,6 +150,29 @@ include density, isolation, statement/line counts and confidence distribution.
 See [task contracts and offline acceptance](docs/AGENT_TASKS.md#m6-quality-contracts)
 for schemas, calibration, limitations and the synthetic-only test commands.
 This quality milestone does not add the optional MCP server.
+
+## Evidence grounding and speaker attribution
+
+A line or span pointer only proves that a source line exists. Extraction output is
+therefore also checked against what the cited lines actually say:
+
+- Names of `person`, `place` and `instrument` entities (or one of their aliases) must
+  appear in the full lines they cite. Case, character width and punctuation are
+  ignored and a light paraphrase passes; a failing entity is dropped on its own.
+  Topics, concepts and events may be the agent's own short label for the lines.
+- When an output has at least 3 entities and more than half of their names are
+  absent from their own citations, the whole output is rejected: the agent did not
+  read the input. This catches agents that answer from the schema alone with
+  well-formed but invented records.
+- Statement speakers come from the `[time] speaker:` prefix of the cited lines.
+  Several lines by one speaker keep that speaker (with the segment time); unprefixed
+  continuation lines belong to the line that opened them; quoted `↳` lines are
+  never attributed to the replier; several speakers leave the speaker empty rather
+  than guessed. A segment summary author such as `mixed` is never used as a speaker.
+
+Agent runners should read `input.json` and write `output.json` themselves. If a
+CLI's schema-constrained mode answers without reading files, run it through
+`[runners.cmd]` without the schema flag. See `tests/test_grounding.py`.
 
 ## Local UI v2
 
