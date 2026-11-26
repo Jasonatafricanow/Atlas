@@ -24,7 +24,7 @@ class MergeTests(unittest.TestCase):
         self.output = json.loads(Path("examples/tasks_demo/extract_entities.good.json").read_text(encoding="utf-8"))
         self.output["entities"][0]["aliases"] = ["Synthetic activity"]
         other = copy.deepcopy(self.output["entities"][0])
-        other.update(tmp_id="e2", name="Synthetic district", type="place")
+        other.update(tmp_id="e2", name="步行街", type="place")  # a place named in the cited line
         self.output["entities"].append(other)
         self.output["relations"] = [{"src": "e1", "dst": "e2", "type": "observed_in",
                                       "valid_from": "2024-01-01", "evidence": other["evidence"]}]

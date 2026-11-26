@@ -6,21 +6,45 @@ from datetime import datetime, timezone
 LINE = re.compile(r"^\[(?P<date>(?:\d{4}-)?\d{2}-\d{2}) (?P<time>\d{2}:\d{2}(?::\d{2})?)\]\s*(?P<speaker>[^:：]+)[:：]")
 
 
+QUOTED = object()   # a "↳ 引用 X：..." continuation: someone else's words, not the sender's
+
+
 def attribution(document, evidence):
     text = document["text"]
     start, end = evidence["span"]
     offset = 0
-    matches = []
+    head = None          # last speaker-prefixed line seen so far
+    heads, speakers = [], set()
+    structured = False
     for line in text.splitlines(keepends=True):
+        match = LINE.match(line)
+        if match:
+            head, structured = match, True
         if start < offset + len(line) and end > offset:
-            matches.append(LINE.match(line))
+            if match:
+                heads.append(match); speakers.add(match["speaker"].strip())
+            elif line.strip().startswith("↳"):
+                speakers.add(QUOTED)
+            elif head is not None:
+                # Continuation (e.g. a forwarded record line) belongs to the line that opened it.
+                if not heads or heads[-1] is not head:
+                    heads.append(head)
+                speakers.add(head["speaker"].strip())
+            else:
+                speakers.add(None)
         offset += len(line)
-    fallback = {"speaker": document.get("author"), "ts": document.get("ts") or None}
-    if len(matches) != 1 or matches[0] is None:
-        # A multi-line quotation cannot identify one speaker/time safely.
-        return fallback if not any(matches) else {"speaker": None, "ts": document.get("ts") or None}
-    match = matches[0]
-    result = dict(fallback, speaker=match["speaker"].strip())
+    author = document.get("author")
+    # "mixed" is a segment summary, never a speaker.
+    fallback = {"speaker": author if author and author != "mixed" else None, "ts": document.get("ts") or None}
+    if not structured:
+        return fallback
+    if len(speakers) != 1 or None in speakers or QUOTED in speakers:
+        # Several speakers, quoted words or unprefixed text: do not guess.
+        return {"speaker": None, "ts": document.get("ts") or None}
+    result = dict(fallback, speaker=next(iter(speakers)))
+    if len(heads) != 1:
+        return result   # one speaker over several messages: keep the segment time
+    match = heads[0]
     date = match["date"]
     if len(date) == 5:
         # Resolve a missing year only within the document's known time interval.

@@ -56,6 +56,49 @@ def check_schema(value, schema, path="$", errors=None):
     return errors
 
 
+NAMED_TYPES = ("person", "place", "instrument")
+UNGROUNDED_MAX = 0.5   # share of entities whose name is absent from their citations
+UNGROUNDED_MIN_ENTITIES = 3   # too few entities to judge a whole output
+
+
+def _fold(text):
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
+
+
+def cited_text(evidence, store):
+    """Full source lines touched by canonical span pointers; None if any pointer is unresolved."""
+    parts = []
+    for pointer in evidence:
+        if "span" not in pointer:
+            return None
+        row = store.db.execute("SELECT text FROM documents WHERE id=?", (pointer["doc_id"],)).fetchone()
+        if row is None:
+            return None
+        text, (start, end) = row[0], pointer["span"]
+        line_start = text.rfind("\n", 0, start) + 1
+        line_end = text.find("\n", end)
+        parts.append(text[line_start:len(text) if line_end < 0 else line_end])
+    return "\n".join(parts)
+
+
+def grounded(names, text):
+    """A name is grounded if it (or an alias) appears in the cited text, ignoring case,
+    width and punctuation; a light paraphrase passes when most of its character
+    bigrams appear (e.g. "INTP姐们" against "INTP姐妹")."""
+    haystack = _fold(text)
+    for name in names:
+        needle = _fold(name)
+        if not needle:
+            continue
+        if needle in haystack:
+            return True
+        grams = {needle[i:i + 2] for i in range(len(needle) - 1)}
+        if len(grams) >= 2 and sum(g in haystack for g in grams) / len(grams) >= 0.6:
+            return True
+    return False
+
+
 def validate_output(kind, output, task_input, store):
     from .evidence import normalize_output
     quote_errors = normalize_output(output, task_input, store)
@@ -139,6 +182,16 @@ def validate_output(kind, output, task_input, store):
             elif "node_id" in op:
                 errors.append("$.ops.node_id: only MERGE_INTO accepts a target")
     if kind == "extract_entities":
+        # Line/span pointers only prove a line exists. An entity must also be named there,
+        # otherwise an agent that never read the input can pass with invented names.
+        # Proper names (people, places, instruments) must appear; topics/concepts/events may
+        # be the agent's own short label for what the lines discuss.
+        for entity in output["entities"]:
+            if entity["type"] not in NAMED_TYPES:
+                continue
+            cited = cited_text(entity["evidence"], store)
+            if cited is not None and not grounded([entity["name"], *entity.get("aliases", [])], cited):
+                errors.append(f"$.entities.name: {entity['type']} name not found in cited source text")
         ids = [e["tmp_id"] for e in output["entities"]]
         statement_ids = [s["tmp_id"] for s in output["statements"]]
         if len(set(ids + statement_ids)) != len(ids + statement_ids):
@@ -176,6 +229,20 @@ def accept_items(kind, output, task_input, store, edges=None):
     errors = check_schema(output, outer)
     if errors:
         return {}, errors, True, {"accepted": 0, "dropped": 0}
+    if kind == "extract_entities":
+        ungrounded, checked = 0, 0
+        for entity in output["entities"]:
+            if not isinstance(entity, dict) or not isinstance(entity.get("name"), str):
+                continue
+            cited = cited_text(entity.get("evidence") or [], store)
+            if cited is None:
+                continue
+            checked += 1
+            ungrounded += not grounded([entity["name"], *(entity.get("aliases") or [])], cited)
+        if checked >= UNGROUNDED_MIN_ENTITIES and ungrounded / checked > UNGROUNDED_MAX:
+            # Most names absent from their own citations: the agent did not read the input.
+            return {}, [f"$.entities: {ungrounded}/{checked} names not found in cited source text; output rejected"], True, \
+                {"accepted": 0, "dropped": len(output["entities"]) + len(output["relations"]) + len(output["statements"])}
     kept = {**output, **{group: [] for group in groups}}
     errors = list(quote_errors)
     seen = set()
