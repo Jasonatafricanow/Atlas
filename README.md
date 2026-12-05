@@ -29,6 +29,8 @@ python -m atlas serve --data-dir <explicit-data-directory>         # local read-
 
 ---
 
+One-page architecture map (module dependencies, interface contracts, pitfalls already hit): [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ## Concepts
 - **Document** (`atlas/schema.py`): the only data contract. `id, source, ts, text, author, channel, tags, meta`.
 - **Adapter**: raw export -> Documents. Core ships only `jsonl_notes`. Chat-app exporters are private adapters.
