@@ -1,10 +1,15 @@
 # ATLAS core
 
-MR-Mem AML stores can be opened through the separate, read-only
-[MR-Mem reader](docs/mrmem_reader.md):
-`python -m atlas serve --backend mrmem --data-dir <directory> --user-id <user> --mrmem-url http://127.0.0.1:8000`.
-Search uses the running MR-Mem service's native retrieval and ranking, with source-backed memory
-details, stored segment versions and verified whole-message evidence.
+[![leak-scan](https://github.com/Jasonatafricanow/Atlas/actions/workflows/leak-scan.yml/badge.svg?branch=main)](https://github.com/Jasonatafricanow/Atlas/actions/workflows/leak-scan.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Python](https://img.shields.io/badge/python-3-3776AB?logo=python&logoColor=white)
+![Data](https://img.shields.io/badge/personal%20data-none%20in%20repo-2e7d4f)
+
+**Turns a personal text archive into a browsable map of how your judgments changed over time, where every claim links back to the line that supports it.**
+
+- **Evidence or it does not merge.** Every extracted record carries a verified pointer (span + quote hash) into the source text, and names must actually appear in the lines they cite; bad evidence is rejected, not repaired.
+- **Agent-friendly task queue.** Extraction runs as offline tasks that any LLM worker can claim and submit; merges are idempotent and supersession is auditable.
+- **Data-free by construction.** No corpus, adapters or default paths ship here, and a leak scan guards every push; your data lives in a separate directory.
 
 A **data-free** framework for turning a personal text corpus into browsable "lenses"
 (judgment lines, timelines, correctable claim lists...). Every extracted record keeps
@@ -13,10 +18,16 @@ lines they cite ([evidence grounding](#evidence-grounding-and-speaker-attributio
 **no personal data and no default data paths**. Your corpus, private adapters,
 private lenses and corrections live in a separate directory/repo you point to.
 
-```
-python -m atlas all --config examples/atlas.config.example.toml   # fictional demo
+<p align="center"><img src="docs/images/ui-overview-demo.png" width="760" alt="ATLAS UI v2 overview with fictional fixture data"></p>
+<p align="center"><sub>UI v2 overview (<code>atlas serve</code>) on the shipped fictional fixture <code>examples/tasks_demo/seed_ui_v2.py</code>: judgment lines, turning points and claims awaiting confirmation, each linked back to its evidence.</sub></p>
+
+```bash
+python -m atlas all --config examples/atlas.config.example.toml   # fictional demo, offline
 # open _demo_out/index.html
+python -m atlas serve --data-dir <explicit-data-directory>         # local read-only UI
 ```
+
+---
 
 ## Concepts
 - **Document** (`atlas/schema.py`): the only data contract. `id, source, ts, text, author, channel, tags, meta`.
@@ -181,3 +192,11 @@ existing graph through the new local, read-only UI. It includes Chinese topic
 timelines, on-demand evidence, search, light/dark themes and entity relations.
 See [UI v2 usage](docs/ui_v2.md) and [data gaps](docs/ui_v2_data_gaps.md).
 The existing offline `build/all` export remains available.
+
+## MR-Mem reader
+
+MR-Mem AML stores can be opened through the separate, read-only
+[MR-Mem reader](docs/mrmem_reader.md):
+`python -m atlas serve --backend mrmem --data-dir <directory> --user-id <user> --mrmem-url http://127.0.0.1:8000`.
+Search uses the running MR-Mem service's native retrieval and ranking, with source-backed memory
+details, stored segment versions and verified whole-message evidence.
