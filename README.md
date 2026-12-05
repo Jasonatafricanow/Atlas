@@ -13,6 +13,9 @@ lines they cite ([evidence grounding](#evidence-grounding-and-speaker-attributio
 **no personal data and no default data paths**. Your corpus, private adapters,
 private lenses and corrections live in a separate directory/repo you point to.
 
+<p align="center"><img src="docs/images/ui-overview-demo.png" width="760" alt="ATLAS UI v2 overview with fictional fixture data"></p>
+<p align="center"><sub>UI v2 overview (<code>atlas serve</code>) on the shipped fictional fixture <code>examples/tasks_demo/seed_ui_v2.py</code>: judgment lines, turning points and claims awaiting confirmation, each linked back to its evidence.</sub></p>
+
 ```
 python -m atlas all --config examples/atlas.config.example.toml   # fictional demo
 # open _demo_out/index.html
