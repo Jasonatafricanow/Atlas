@@ -1,166 +1,206 @@
-"""Read-only AML storage projection, versioned against MR-Mem bb0d296.
+"""Read-only HTTP projection over MR-Mem v0.2 (/v1/export/* and /search).
 
-Never instantiate MemoryRuntime: constructors migrate stores and Search may compile.
-This first reader uses literal semantic-text search, not provider retrieval ranking.
+All direct SQLite access to MR-Mem stores has been retired; multi-tenant
+isolation, forgotten-edge pruning, SHA-256 verification, and time_given
+invariants are enforced server-side by MR-Mem v0.2.
 """
-import hashlib
-import json
-import sqlite3
-from contextlib import closing
+from __future__ import annotations
+
 from pathlib import Path
+from typing import Any
+
+_EMPTY_META_ID = "meta:no_recorded_evidence"
+_FORGOTTEN_TOMBSTONE_ID = "meta:forgotten_tombstone"
 
 
 class MrMemReader:
-    def __init__(self, root, user_id, search_service=None):
-        if not user_id or not user_id.strip():
+    def __init__(self, first: Any, second: Any = None, third: Any = None, *, data_dir: str | Path | None = None) -> None:
+        """Initialize a read-only MR-Mem v0.2 HTTP reader.
+
+        Preferred signature:
+            ``MrMemReader(user_id, service, *, data_dir=None)``
+
+        Backward-compatible legacy positional signature:
+            ``MrMemReader(data_dir, user_id, service)``
+        """
+        if third is not None or isinstance(first, Path) or first is None or isinstance(second, str):
+            resolved_data_dir = first if data_dir is None else data_dir
+            resolved_user_id = second
+            resolved_service = third
+        else:
+            resolved_user_id = first
+            resolved_service = second
+            resolved_data_dir = data_dir
+
+        if not isinstance(resolved_user_id, str) or not resolved_user_id.strip():
             raise ValueError("MR-Mem requires an explicit user ID")
-        self.root, self.user_id = Path(root), user_id
-        self.search_service = search_service
-        for name in ("memory.sqlite", "aml_source.sqlite"):
-            if not (self.root / name).is_file():
-                raise ValueError("MR-Mem stores unavailable")
+        if resolved_service is None:
+            raise ValueError("MrMemReader requires an active MR-Mem HTTP service (--mrmem-url)")
 
-    def connect(self, name):
-        db = sqlite3.connect((self.root / name).resolve().as_uri() + "?mode=ro", uri=True)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA query_only=ON")
-        return db
+        self.user_id: str = resolved_user_id.strip()
+        self.service: Any = resolved_service
+        self.search_service: Any = resolved_service
+        self.data_dir: Path | None = Path(resolved_data_dir).resolve() if resolved_data_dir else None
+        self.root: Path | None = self.data_dir
 
-    def memories(self):
-        with closing(self.connect("memory.sqlite")) as db:
-            rows = [json.loads(r[0]) for r in db.execute("SELECT payload FROM canonical_memory")]
-        return {m["memory_id"]: m for m in rows
-                if m["scope"].get("user_id") == self.user_id
-                and m["scope"].get("domain") == "user" and m["lifecycle"] == "active"}
+    def _pointer(self, ref: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "source_namespace": "aml",
+            "session_id": ref.get("session_id"),
+            "record_id": ref.get("record_id"),
+            "fingerprint": ref.get("fingerprint"),
+        }
 
-    def pointer(self, ref):
-        return {k: ref.get(k) for k in
-                ("source_namespace", "session_id", "record_id", "fingerprint")}
+    def _project_item(self, memory: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": memory["memory_id"],
+            "text": memory["content"],
+            "ts": memory.get("occurred_at"),
+            "evidence": [self._pointer(r) for r in (memory.get("source_refs") or [])],
+        }
 
-    def source(self, ref):
-        if ref.get("source_namespace") != "aml" or not ref.get("fingerprint"):
-            raise ValueError("unsupported or unversioned source")
-        with closing(self.connect("aml_source.sqlite")) as db:
-            row = db.execute("SELECT * FROM messages WHERE record_id=? AND user_id=? AND session_id=?",
-                             (ref["record_id"], self.user_id, ref["session_id"])).fetchone()
-        if row is None:
-            raise KeyError("source unavailable")
-        if (row["fingerprint"] != ref["fingerprint"] or
-                hashlib.sha256(row["content"].encode("utf-8")).hexdigest() != ref["fingerprint"]):
-            raise ValueError("source version changed")
-        return row
+    def _project_segment(self, seg: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "thread_id": seg["thread_id"],
+            "summary": seg["summary"],
+            "last_seq": seg["last_seq"],
+            "member_ids": list(seg.get("member_ids") or []),
+        }
 
-    def item(self, memory):
-        refs = memory["provenance"].get("source_refs", [])
-        if not refs:
-            raise ValueError("source-backed memory required")
-        sources = [self.source(r) for r in refs]
-        times = [r["occurred_at"] for r in sources if r["time_given"]]
-        return {"id": memory["memory_id"], "text": memory["content"],
-                "ts": min(times) if times else None,
-                "evidence": [self.pointer(r) for r in refs]}
+    def overview(self, params: dict[str, Any]) -> dict[str, Any]:
+        mem_resp = self.service.export_memories(self.user_id, active_only=True, limit=100)
+        seg_resp = self.service.export_segments(self.user_id, limit=100)
+        items = [self._project_item(m) for m in (mem_resp.get("data") or [])]
+        segments = [self._project_segment(s) for s in (seg_resp.get("data") or [])]
+        return {
+            "backend": "mrmem",
+            "items": items,
+            "segments": segments,
+            "memory_count": int(mem_resp.get("total", len(items))),
+            "segment_count": int(seg_resp.get("total", len(segments))),
+            "lines": [],
+            "nodes": [],
+        }
 
-    def search(self, params):
-        if self.search_service is not None:
-            query = params.get('q', '').strip()
-            if not query:
-                return {'items': [], 'search_mode': 'mrmem_runtime', 'limit':100}
-            found = self.search_service.search(self.user_id, query)
-            current = self.memories()
-            items = []
-            for hit in found:
-                identifier = hit['id']
-                ids = [identifier] if identifier in current else []
-                if identifier.startswith('line:') and identifier[5:] in current:
-                    ids = [identifier[5:]]
-                elif identifier.startswith('raw:'):
-                    record = identifier[4:]
-                    ids = [m['memory_id'] for m in current.values() if any(
-                        r.get('record_id') == record for r in m['provenance'].get('source_refs', []))]
-                elif identifier.startswith('thread:'):
-                    with closing(self.connect('aml_source.sqlite')) as db:
-                        ids = [r[0] for r in db.execute(
-                            'SELECT memory_id FROM thread_members WHERE user_id=? AND thread_id=?',
-                            (self.user_id, identifier[7:])) if r[0] in current]
-                linked = []
-                for mid in dict.fromkeys(ids):
-                    try:
-                        self.item(current[mid])
-                    except (KeyError, ValueError):
-                        continue
-                    linked.append(mid)
-                items.append({'id':identifier, 'text':hit['content'], 'score':hit.get('score'),
-                              'ts':hit.get('created_at'), 'memory_ids':linked})
-            return {'items':items, 'search_mode':'mrmem_runtime', 'limit':100}
-        query = params.get("q", "").strip().casefold()
-        items = []
-        for memory in self.memories().values():
-            if query and query not in memory["content"].casefold():
-                continue
-            try:
-                items.append(self.item(memory))
-            except (KeyError, ValueError):
-                continue
-        items.sort(key=lambda x: (x["ts"] is None, x["ts"] or "", x["id"]))
-        return {"items": items[:100], "search_mode": "literal_semantic_text", "limit": 100}
-
-    def detail(self, params):
-        memory = self.memories()[params["id"]]
-        item = self.item(memory)
-        with closing(self.connect("aml_source.sqlite")) as db:
-            segments = [dict(r) for r in db.execute(
-                "SELECT t.thread_id,t.summary,t.last_seq FROM threads t JOIN thread_members m "
-                "ON t.user_id=m.user_id AND t.thread_id=m.thread_id "
-                "WHERE m.user_id=? AND m.memory_id=? AND t.summary<>'' ORDER BY t.last_seq", (self.user_id, item["id"]))]
-        # Preserve version boundaries rather than inventing a whole-Line summary.
-        current = self.memories()
-        visible = []
-        with closing(self.connect("aml_source.sqlite")) as db:
-            for segment in segments:
-                members = [r[0] for r in db.execute(
-                    "SELECT memory_id FROM thread_members WHERE user_id=? AND thread_id=?",
-                    (self.user_id, segment["thread_id"]))]
-                try:
-                    for member in members:
-                        self.item(current[member])
-                except (KeyError, ValueError):
-                    continue
-                visible.append(dict(segment, member_ids=members))
-        item["segments"] = visible
+    def detail(self, params: dict[str, Any]) -> dict[str, Any]:
+        mem_id = params["id"]
+        resp = self.service.export_memories(
+            self.user_id,
+            memory_ids=[mem_id],
+            active_only=True,
+            include_segments=True,
+            limit=1,
+        )
+        rows = resp.get("data") or []
+        if not rows:
+            raise KeyError("memory unavailable")
+        mem = rows[0]
+        item = self._project_item(mem)
+        item["segments"] = [self._project_segment(s) for s in (mem.get("segments") or [])]
         return item
 
-    def evidence(self, params):
-        memory = self.memories()[params["id"]]
+    def evidence(self, params: dict[str, Any]) -> dict[str, Any]:
+        mem_id = params["id"]
         index = int(params["index"])
-        refs = memory["provenance"]["source_refs"]
-        if index < 0 or index >= len(refs):
+        if index < 0:
             raise ValueError("invalid evidence index")
-        ref = refs[index]
-        row = self.source(ref)
-        if params.get("fingerprint") != ref.get("fingerprint"):
-            raise ValueError("evidence selection changed")
-        return {"ref": self.pointer(ref), "quote": row["content"], "role": row["role"],
-                "ts": row["occurred_at"] if row["time_given"] else None,
-                "verification": "source_fingerprint_matched"}
+        expected_fp = params.get("fingerprint")
+        if not isinstance(expected_fp, str) or not expected_fp.strip():
+            raise ValueError("evidence fingerprint required")
 
-    def unavailable(self, params):
-        return {"backend":"mrmem", "message":"当前 MR-Mem 阅读合同未提供实体图谱与画像接口。记忆过程、原生搜索和来源证据可从左侧访问。"}
+        resp = self.service.export_evidence(
+            self.user_id,
+            memory_id=mem_id,
+            ref_index=index,
+            expected_fingerprint=expected_fp,
+        )
+        rows = resp.get("data") or []
+        if rows:
+            ev = rows[0]
+            return {
+                "ref": {
+                    "source_namespace": "aml",
+                    "session_id": ev["session_id"],
+                    "record_id": ev["record_id"],
+                    "fingerprint": ev["fingerprint"],
+                },
+                "quote": ev["content"],
+                "role": ev["role"],
+                "ts": ev.get("occurred_at"),
+                "verification": ev.get("verification", "source_fingerprint_matched"),
+            }
 
-    def overview(self, params):
-        items = []
-        for memory in self.memories().values():
-            try:
-                items.append(self.item(memory))
-            except (KeyError, ValueError):
+        # Distinguish missing/forgotten memory (404 KeyError) from stale fingerprint/index (409 ValueError).
+        mem_resp = self.service.export_memories(
+            self.user_id,
+            memory_ids=[mem_id],
+            active_only=True,
+            limit=1,
+        )
+        if not (mem_resp.get("data") or []):
+            raise KeyError("memory unavailable")
+        raise ValueError("evidence index out of range or source fingerprint changed")
+
+    def _search_with_context(self, params: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+        query = params.get("q", "").strip()
+        if not query:
+            return {"items": [], "search_mode": "mrmem_runtime", "limit": 100}, {}
+        found = self.service.search(self.user_id, query, top_k=100)
+        all_mems = self.service.export_all_memories(self.user_id, active_only=True)
+        visible_by_id: dict[str, dict[str, Any]] = {m["memory_id"]: m for m in all_mems}
+        by_record_id: dict[str, list[str]] = {}
+        for mem in all_mems:
+            mid = mem["memory_id"]
+            for ref in mem.get("source_refs") or []:
+                rid = ref.get("record_id")
+                if rid:
+                    by_record_id.setdefault(rid, []).append(mid)
+
+        segments_by_thread: dict[str, list[str]] | None = None
+        items: list[dict[str, Any]] = []
+        for hit in found:
+            identifier = hit["id"]
+            if identifier == _EMPTY_META_ID:
                 continue
-        items.sort(key=lambda x: (x["ts"] is None, x["ts"] or "", x["id"]))
-        visible = {m["id"] for m in items}
-        with closing(self.connect("aml_source.sqlite")) as db:
-            members = {}
-            for row in db.execute("SELECT thread_id,memory_id FROM thread_members WHERE user_id=?", (self.user_id,)):
-                members.setdefault(row[0], []).append(row[1])
-            segments = [dict(row, member_ids=members.get(row["thread_id"], [])) for row in db.execute(
-                "SELECT thread_id,summary,last_seq FROM threads WHERE user_id=? AND summary<>'' ORDER BY last_seq DESC", (self.user_id,))]
-        segments = [s for s in segments if s["member_ids"] and set(s["member_ids"]) <= visible]
-        return {"backend":"mrmem", "items":items[:100], "segments":segments[:100],
-                "memory_count":len(items), "segment_count":len(segments), "lines":[], "nodes":[]}
+            if identifier == _FORGOTTEN_TOMBSTONE_ID:
+                linked: list[str] = []
+            else:
+                ids: list[str] = []
+                if identifier in visible_by_id:
+                    ids = [identifier]
+                elif identifier.startswith(("line:", "stretch:", "conflict:")):
+                    candidate = identifier.split(":", 1)[1]
+                    if candidate in visible_by_id:
+                        ids = [candidate]
+                elif identifier.startswith("thread:"):
+                    if segments_by_thread is None:
+                        segments_by_thread = {
+                            s["thread_id"]: list(s.get("member_ids") or [])
+                            for s in self.service.export_all_segments(self.user_id)
+                        }
+                    tid = identifier[7:]
+                    ids = [mid for mid in segments_by_thread.get(tid, []) if mid in visible_by_id]
+                elif identifier.startswith("raw:"):
+                    rid = identifier[4:]
+                    ids = list(by_record_id.get(rid, []))
+                linked = list(dict.fromkeys(ids))
+            items.append(
+                {
+                    "id": identifier,
+                    "text": hit["content"],
+                    "score": hit.get("score"),
+                    "ts": hit.get("created_at"),
+                    "memory_ids": linked,
+                }
+            )
+        return {"items": items, "search_mode": "mrmem_runtime", "limit": 100}, visible_by_id
+
+    def search(self, params: dict[str, Any]) -> dict[str, Any]:
+        result, _ = self._search_with_context(params)
+        return result
+
+    def unavailable(self, params: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "backend": "mrmem",
+            "message": "当前 MR-Mem 阅读合同未提供实体图谱与画像接口。记忆过程、原生搜索和来源证据可从左侧访问。",
+        }

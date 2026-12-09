@@ -51,7 +51,8 @@ def build(cfg, st=None):
     # data.js lets index.html work from file:// without fetch
     with open(os.path.join(out, "data.js"), "w", encoding="utf-8") as f:
         f.write("window.ATLAS_DATA=" + json.dumps(data, ensure_ascii=False) + ";")
-    shutil.copy(os.path.join(HERE, "..", "web", "index.html"), os.path.join(out, "index.html"))
+    from .server import web_root
+    shutil.copy(str(web_root() / "index.html"), os.path.join(out, "index.html"))
     print(f"built {len(views)} views from {len(docs)} docs -> {out}")
 
 def main(argv=None):
@@ -60,16 +61,18 @@ def main(argv=None):
     for name in ("index-mentions", "suggest-merges"):
         commands.add_parser(name).add_argument("--data-dir", required=True)
     server = commands.add_parser("serve", help="read-only local UI")
-    server.add_argument("--data-dir", required=True)
+    server.add_argument("--data-dir", help="local Atlas store directory (optional in --backend mrmem mode)")
     server.add_argument("--archive-file", help="explicit legacy fullpass JSON for the original UI")
     server.add_argument("--folio-file", help="explicit sealed-folio JSON seed")
     server.add_argument("--state-dir", help="separate writable annotation store")
-    server.add_argument("--runtime-writes", action="store_true", help="enable explicit Add and instance-wide Flush controls")
+    server.add_argument("--runtime-writes", action="store_true", help="enable explicit Add and Flush controls")
     server.add_argument("--backend", choices=("atlas", "mrmem"), default="atlas")
     server.add_argument("--user-id", help="required scope for MR-Mem reading")
-    server.add_argument("--mrmem-url", help="MR-Mem loopback service root, required for native retrieval")
+    server.add_argument("--mrmem-url", help="MR-Mem HTTP(S) service root, required for --backend mrmem")
     server.add_argument("--mrmem-token-env", help="environment variable containing the service token")
-    server.add_argument("--host", default="127.0.0.1", choices=("127.0.0.1", "localhost"))
+    server.add_argument("--host", default="127.0.0.1")
+    server.add_argument("--allow-non-loopback", action="store_true", help="allow binding non-loopback host (e.g. 0.0.0.0 in Docker)")
+    server.add_argument("--allowed-origins", help="comma-separated allowed Origin headers for reverse proxy / container access")
     server.add_argument("--port", type=int, default=8765)
     server.add_argument("--digest-dir", help="optional read-only digest output directory")
     server.add_argument("--config", help="optional config with [paths].digest_dir")
@@ -130,21 +133,35 @@ def main(argv=None):
             return 0
         if a.cmd == "serve":
             from .server import serve
+            if not a.allow_non_loopback and a.host not in ("127.0.0.1", "localhost"):
+                raise ValueError("--host must be 127.0.0.1 or localhost unless --allow-non-loopback is set")
             digest_dir = a.digest_dir or (C.load_digest_dir(a.config) if a.config else None)
             options = {"digest_dir": digest_dir} if digest_dir else {}
+            if a.allow_non_loopback:
+                options["allow_non_loopback"] = True
+            if a.allowed_origins:
+                options["allowed_origins"] = [o.strip() for o in a.allowed_origins.split(",") if o.strip()]
             if a.backend == "mrmem":
                 if not a.user_id or not a.user_id.strip():
                     raise ValueError("--backend mrmem requires --user-id")
                 options["mrmem_user"] = a.user_id
                 if not a.mrmem_url:
-                    raise ValueError('--backend mrmem requires --mrmem-url for native retrieval')
+                    raise ValueError("--backend mrmem requires --mrmem-url")
                 options.update(mrmem_url=a.mrmem_url, mrmem_token_env=a.mrmem_token_env)
-            elif a.user_id:
-                raise ValueError("--user-id requires --backend mrmem")
+            else:
+                if a.user_id:
+                    raise ValueError("--user-id requires --backend mrmem")
+                if not a.archive_file and not a.data_dir:
+                    raise ValueError("--backend atlas requires --data-dir")
             if a.archive_file:
-                options.update(archive_file=a.archive_file,folio_file=a.folio_file,state_dir=a.state_dir,runtime_writes=a.runtime_writes)
-                if a.mrmem_url and a.backend=='atlas':
-                    raise ValueError('native service requires --backend mrmem and an explicit native data directory')
+                options.update(
+                    archive_file=a.archive_file,
+                    folio_file=a.folio_file,
+                    state_dir=a.state_dir,
+                    runtime_writes=a.runtime_writes,
+                )
+                if a.mrmem_url and a.backend == "atlas":
+                    raise ValueError("native service requires --backend mrmem")
             serve(a.data_dir, a.host, a.port, **options)
             return 0
         if a.cmd in ("tasks", "graph", "profile"):
