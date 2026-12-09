@@ -1,12 +1,15 @@
 """ATLAS adapter preserving the existing read-model projections and errors."""
 from ..web_data import ReadModel
-from .digests import DigestSource
 
 
 class AtlasSqliteBackend:
     def __init__(self, data_dir, sensitive=False, digest_dir=None):
         self.model = ReadModel(data_dir, sensitive)
-        self.digest_source = DigestSource(digest_dir, self.model) if digest_dir else None
+        if digest_dir:
+            from .digests import DigestSource
+            self.digest_source = DigestSource(digest_dir, self.model)
+        else:
+            self.digest_source = None
 
     def digests(self):
         return self.digest_source

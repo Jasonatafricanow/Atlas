@@ -1,5 +1,6 @@
 """Schema checks plus source-backed evidence checks, without dependencies."""
 import hashlib
+import importlib.resources
 import json
 import math
 import re
@@ -9,7 +10,14 @@ SCHEMAS = Path(__file__).resolve().parents[1] / "schemas"
 
 
 def schema_for(name):
-    return json.loads((SCHEMAS / (name + ".schema.json")).read_text(encoding="utf-8"))
+    local = SCHEMAS / (name + ".schema.json")
+    if local.is_file():
+        return json.loads(local.read_text(encoding="utf-8"))
+    return json.loads(
+        importlib.resources.files("atlas")
+        .joinpath("schemas", name + ".schema.json")
+        .read_text(encoding="utf-8")
+    )
 
 
 def check_schema(value, schema, path="$", errors=None):

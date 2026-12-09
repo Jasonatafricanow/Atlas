@@ -1,59 +1,121 @@
-import hashlib
-import json
+"""MrMemFull pure HTTP export projection + local atlas_precision.sqlite tests."""
+from __future__ import annotations
+
 import sqlite3
 import unittest
 from contextlib import closing
+
 import test_mrmem_reader as fixtures
 from atlas.backends.mrmem_full import MrMemFull
 
 
 class NativeProjectionTests(unittest.TestCase):
-    write_memory=fixtures.ReaderTests.write_memory
-
     def setUp(self):
         fixtures.ReaderTests.setUp(self)
-        self.reader=MrMemFull(self.root,'fiction-user')
-        with closing(sqlite3.connect(self.root/'aml_source.sqlite')) as db:
-            db.execute('ALTER TABLE messages ADD COLUMN seq INTEGER DEFAULT 1');db.commit()
+        self.reader = MrMemFull("fiction-user", self.service, data_dir=self.root)
 
-    def test_scoped_source_version_and_history(self):
-        source=self.reader.sources({})['items'][0]
-        self.assertIsNone(source['ts'])
-        self.assertEqual(self.reader.raw_evidence(dict(id='r',fingerprint=self.fp))['quote'],'虚构花圃')
-        with self.assertRaises(KeyError): MrMemFull(self.root,'other').raw_evidence(dict(id='r',fingerprint=self.fp))
-        self.assertEqual(self.reader.history({})['total'],1)
-        self.assertEqual(self.reader.catalog({})['total'],1)
+    def _write_precision(self, rows):
+        with closing(sqlite3.connect(self.root / "atlas_precision.sqlite")) as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS atlas_source_precision("
+                "record_id TEXT PRIMARY KEY, source_date TEXT, precision TEXT, "
+                "session_display_name TEXT, source_kind TEXT, sensitive INTEGER DEFAULT 0)"
+            )
+            db.executemany(
+                "INSERT OR REPLACE INTO atlas_source_precision VALUES(?,?,?,?,?,?)",
+                rows,
+            )
+            db.commit()
 
-    def test_line_states_and_incomplete_evidence_preserve_projection(self):
-        scope={k:None for k in ['agent_id','persona_id','relationship_id','world_id','interaction_id']}
-        scope.update(domain='user',user_id='fiction-user')
-        key=hashlib.sha256(json.dumps(scope,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
-        root=self.root/'lce_tree'/key;root.mkdir(parents=True)
-        with closing(sqlite3.connect(root/'lines.sqlite')) as db:
-            db.executescript('CREATE TABLE line_nodes(node_id,line_id,block_id); CREATE TABLE line_node_states(node_id,state_id,knowledge_at); CREATE TABLE line_node_memberships(node_id,retired_at); CREATE TABLE line_edges(line_id,parent_node_id,child_node_id,kind); CREATE TABLE line_edge_revisions(line_id,parent_node_id,child_node_id,retired_at);')
-            db.execute("INSERT INTO line_nodes VALUES('n','line','block')")
-            db.execute("INSERT INTO line_node_states VALUES('n','m','2024-01-01')")
-            db.execute("INSERT INTO line_node_memberships VALUES('n',NULL)");db.commit()
-        graph=self.reader.graph({})
-        self.assertEqual(graph['lines'],['line'])
-        self.assertTrue(graph['nodes'][0]['evidence_complete'])
-        with closing(sqlite3.connect(self.root/'aml_source.sqlite')) as db:
-            db.execute("UPDATE messages SET content='changed'");db.commit()
-        graph=self.reader.graph({})
-        self.assertEqual(len(graph['nodes']),1)
-        self.assertFalse(graph['nodes'][0]['evidence_complete'])
-        with self.assertRaises(ValueError):self.reader.raw_evidence(dict(id='r',fingerprint=self.fp))
+    def test_scoped_source_version_history_and_forgotten_block(self):
+        source = self.reader.sources({})["items"][0]
+        self.assertIsNone(source["ts"])
+        self.assertEqual(self.reader.raw_evidence({"id": "r", "fingerprint": self.fp})["quote"], "虚构花圃")
 
-    def test_preserved_date_precision_and_raw_search_pointer(self):
-        with closing(sqlite3.connect(self.root/'aml_source.sqlite')) as db:
-            db.execute('CREATE TABLE atlas_source_precision(record_id,source_date,precision,session_display_name,source_kind)')
-            db.execute("INSERT INTO atlas_source_precision VALUES('r','2024-01-01','day','fictional session','legacy_quote_extract')");db.commit()
-        self.assertEqual(self.reader.catalog({})['items'][0]['ts'],'2024-01-01')
-        self.assertEqual(self.reader.sources({})['items'][0]['session_display_name'],'fictional session')
-        self.assertEqual(self.reader.raw_evidence(dict(id='r',fingerprint=self.fp))['time_precision'],'day')
-        class Service:
-            def search(inner,user,query):return [dict(id='raw:r',content='fictional readout')]
-        reader=MrMemFull(self.root,'fiction-user',Service())
-        result=reader.search({'q':'fiction'})['items'][0]
-        self.assertEqual(result['raw_source'],dict(id='r',fingerprint=self.fp))
-        self.assertEqual(result['ts'],'2024-01-01')
+        other = MrMemFull("other", self.service, data_dir=self.root)
+        with self.assertRaises(KeyError):
+            other.raw_evidence({"id": "r", "fingerprint": self.fp})
+
+        # Add a superseded memory + a forgotten memory with an exclusive record
+        self.mock_server.add_message(
+            record_id="r-old", user_id="fiction-user", session_id="s", content="旧记忆原话", time_given=True, occurred_at="2025-01-01T00:00:00+00:00"
+        )
+        self.mock_server.add_memory(
+            memory_id="m-old", user_id="fiction-user", content="旧记忆", source_record_ids=["r-old"], lifecycle="superseded"
+        )
+        self.mock_server.add_message(
+            record_id="r-secret", user_id="fiction-user", session_id="s", content="已遗忘私密原文", time_given=True, occurred_at="2025-02-01T00:00:00+00:00"
+        )
+        self.mock_server.add_memory(
+            memory_id="m-forgotten", user_id="fiction-user", content="已遗忘记忆", source_record_ids=["r-secret"], forgotten=True
+        )
+
+        # catalog only returns active non-forgotten; history returns active + superseded (never forgotten!)
+        self.assertEqual(self.reader.catalog({})["total"], 1)
+        hist = self.reader.history({})
+        self.assertEqual({r["id"] for r in hist["items"]}, {"m", "m-old"})
+        self.assertNotIn("m-forgotten", {r["id"] for r in hist["items"]})
+
+        # raw_evidence refuses forgotten record (blocked_records = forgotten_refs - active_refs)
+        with self.assertRaises(KeyError):
+            self.reader.raw_evidence({"id": "r-secret", "fingerprint": fixtures.sha256_text("已遗忘私密原文")})
+        # Fingerprint mismatch on a visible record raises 409 (ValueError)
+        with self.assertRaises(ValueError):
+            self.reader.raw_evidence({"id": "r", "fingerprint": "wrong-fp"})
+
+    def test_graph_and_products_projected_from_export_api(self):
+        # Single memory without segments or relations -> graph unavailable
+        self.assertFalse(self.reader.graph({})["available"])
+
+        self.mock_server.add_message(
+            record_id="r2", user_id="fiction-user", session_id="s", content="虚构花圃雨水记录", time_given=True, occurred_at="2026-01-05T10:00:00+00:00"
+        )
+        self.mock_server.add_memory(
+            memory_id="m2",
+            user_id="fiction-user",
+            content="记录雨水收集",
+            source_record_ids=["r2"],
+            supports_memory_ids=["m"],
+        )
+        self.mock_server.add_segment(
+            user_id="fiction-user",
+            thread_id="thread-garden",
+            summary="花圃观察与雨水记录",
+            last_seq=5,
+            member_ids=["m", "m2"],
+        )
+
+        graph = self.reader.graph({})
+        self.assertTrue(graph["available"])
+        self.assertEqual(graph["lines"], ["thread-garden"])
+        self.assertEqual(len(graph["nodes"]), 2)
+        self.assertEqual(len(graph["edges"]), 1)
+        self.assertEqual(graph["edges"][0]["kind"], "supports")
+
+        products = self.reader.products({})
+        self.assertEqual(len(products["semantic_relations"]), 1)
+        self.assertEqual(products["semantic_relations"][0]["relation"], "supports")
+        self.assertEqual(len(products["memory_threads"]), 1)
+        self.assertEqual(products["memory_attention"], [])
+
+    def test_local_atlas_precision_sidecar_and_raw_search_pointer(self):
+        self._write_precision([("r", "2024-01-01", "day", "fictional session", "legacy_quote_extract", 0)])
+        self.assertEqual(self.reader.catalog({})["items"][0]["ts"], "2024-01-01")
+        self.assertEqual(self.reader.sources({})["items"][0]["session_display_name"], "fictional session")
+        self.assertEqual(self.reader.raw_evidence({"id": "r", "fingerprint": self.fp})["time_precision"], "day")
+
+        self.mock_server.search_hits = [{"id": "raw:r", "content": "fictional readout", "score": 0.9}]
+        result = self.reader.search({"q": "fiction"})["items"][0]
+        self.assertEqual(result["raw_source"], {"id": "r", "fingerprint": self.fp})
+        self.assertEqual(result["ts"], "2024-01-01")
+
+        # Forgotten raw hit must NOT attach raw_source
+        self.mock_server.add_message(record_id="r-f", user_id="fiction-user", session_id="s", content="被遗忘原文")
+        self.mock_server.add_memory(memory_id="m-f", user_id="fiction-user", content="被遗忘记忆", source_record_ids=["r-f"], forgotten=True)
+        self.mock_server.search_hits = [{"id": "raw:r-f", "content": "stale raw hit", "score": 0.5}]
+        forgotten_res = self.reader.search({"q": "forgotten"})["items"][0]
+        self.assertNotIn("raw_source", forgotten_res)
+
+
+if __name__ == "__main__":
+    unittest.main()
