@@ -200,3 +200,29 @@ MR-Mem AML stores can be opened through the separate, read-only
 `python -m atlas serve --backend mrmem --data-dir <directory> --user-id <user> --mrmem-url http://127.0.0.1:8000`.
 Search uses the running MR-Mem service's native retrieval and ranking, with source-backed memory
 details, stored segment versions and verified whole-message evidence.
+
+## Docker
+
+The root `Dockerfile` ships a non-root container (`atlas`, uid `10001`) with default entrypoint `atlas serve --host 0.0.0.0 --port 8765 --allow-non-loopback`, persistent data volume `/var/lib/atlas`, and a built-in `HEALTHCHECK` against `/app.html`:
+
+```bash
+docker build -t atlas:0.2.0 .
+docker run -d --name atlas \
+  -p 127.0.0.1:8767:8765 \
+  -v atlas-data:/var/lib/atlas \
+  -e ATLAS_MRMEM_TOKEN="<token>" \
+  -e ATLAS_ALLOWED_HOSTS="127.0.0.1:8767,localhost:8767" \
+  -e ATLAS_ALLOWED_ORIGINS="" \
+  atlas:0.2.0 \
+  --backend mrmem --mrmem-url http://mr-mem:8765 --user-id default
+```
+
+When publishing behind a reverse proxy or non-loopback host, configure `ATLAS_ALLOWED_HOSTS` and (optionally) `ATLAS_ALLOWED_ORIGINS` to allowlist the expected `Host` / `Origin` headers.
+
+## Companion Suite (Full-Stack Deployment)
+
+This repository is part of a modular 7-repository personal agent suite (enabled in the stack via `--profile insights`). Each component runs standalone, or together via the public Docker Compose stack in [Agent-WorkBench](https://github.com/Jasonatafricanow/Agent-WorkBench) (`deploy/compose.stack.yaml`):
+
+- **Core stack**: [Agent-WorkBench](https://github.com/Jasonatafricanow/Agent-WorkBench) (task SQL authority, dashboard, outbox dispatcher, companion daemon) · [Mind-Runtime](https://github.com/Jasonatafricanow/Mind-Runtime) (wake intent & proactive ledger) · [MR-Mem](https://github.com/Jasonatafricanow/MR-Mem) (semantic memory & MCP)
+- **Insights profile (`--profile insights`)**: [facetide-mcp](https://github.com/Jasonatafricanow/facetide-mcp) · **[Atlas](https://github.com/Jasonatafricanow/Atlas)**
+- **Health profile (`--profile health`)**: [Statebar-mcp](https://github.com/Jasonatafricanow/Statebar-mcp) · [Nutrition-Tracker-MCP](https://github.com/Jasonatafricanow/Nutrition-Tracker-MCP)
