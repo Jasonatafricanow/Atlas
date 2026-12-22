@@ -22,7 +22,7 @@ class FullApp:
         from .model_readout import ModelReadout
         self.model_reader = ModelReadout(self.native, codex_reader) if self.native and codex_reader else None
 
-    def get(self, route, params):
+    def get(self, route, params, *, allow_csrf_token=True):
         if route == 'archive/data':
             return self.archive.projection(params.get('sensitive') == '1')
         if route == 'archive/verify':
@@ -38,7 +38,7 @@ class FullApp:
                 model_read=self.model_reader is not None,
                 model='gpt-6.1-terra' if self.model_reader else None,
                 reasoning_effort='medium' if self.model_reader else None,
-                token=self.token,
+                token=self.token if allow_csrf_token else None,
                 source_contract='MR-Mem v0.2 (/v1/export/*)',
             )
         if route == 'runtime/health':
@@ -51,7 +51,12 @@ class FullApp:
             if not self.folio:
                 raise KeyError('folio not configured')
             doc = self.folio.read()
-            return dict(doc=doc, revision=digest(doc), scope=digest(str(self.folio.seed.resolve()))[:20], token=self.token)
+            return dict(
+                doc=doc,
+                revision=digest(doc),
+                scope=digest(str(self.folio.seed.resolve()))[:20],
+                token=self.token if allow_csrf_token else None,
+            )
         if route.startswith('runtime/'):
             if not self.native:
                 raise KeyError('native store not configured')
@@ -70,7 +75,7 @@ class FullApp:
             return methods[route[8:]](params)
         raise KeyError('unknown full-app route')
 
-    def post(self, route, payload):
+    def post(self, route, payload, params=None):
         if route == 'folio':
             if not self.folio:
                 raise KeyError('folio unavailable')
@@ -78,7 +83,10 @@ class FullApp:
         if route == 'runtime/read':
             if not self.model_reader:
                 raise PermissionError('model reader disabled')
-            return self.model_reader.read(payload.get('query'))
+            sensitive = bool(
+                payload.get('sensitive') is True or (params or {}).get('sensitive') == '1'
+            )
+            return self.model_reader.read(payload.get('query'), sensitive=sensitive)
         if not self.runtime_writes or not self.service:
             raise PermissionError('runtime mutations disabled')
         if route == 'runtime/add':

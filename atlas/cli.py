@@ -72,6 +72,7 @@ def main(argv=None):
     server.add_argument("--mrmem-token-env", help="environment variable containing the service token")
     server.add_argument("--host", default="127.0.0.1")
     server.add_argument("--allow-non-loopback", action="store_true", help="allow binding non-loopback host (e.g. 0.0.0.0 in Docker)")
+    server.add_argument("--auth-token", help="operator bearer token (defaults to ATLAS_AUTH_TOKEN; required with --allow-non-loopback)")
     server.add_argument("--allowed-origins", help="comma-separated allowed Origin headers for reverse proxy / container access")
     server.add_argument("--port", type=int, default=8765)
     server.add_argument("--digest-dir", help="optional read-only digest output directory")
@@ -135,10 +136,14 @@ def main(argv=None):
             from .server import serve
             if not a.allow_non_loopback and a.host not in ("127.0.0.1", "localhost"):
                 raise ValueError("--host must be 127.0.0.1 or localhost unless --allow-non-loopback is set")
+            if a.allow_non_loopback and not (a.auth_token or os.environ.get("ATLAS_AUTH_TOKEN", "")).strip():
+                raise ValueError("--allow-non-loopback requires --auth-token or ATLAS_AUTH_TOKEN")
             digest_dir = a.digest_dir or (C.load_digest_dir(a.config) if a.config else None)
             options = {"digest_dir": digest_dir} if digest_dir else {}
             if a.allow_non_loopback:
                 options["allow_non_loopback"] = True
+            if a.auth_token is not None:
+                options["auth_token"] = a.auth_token
             if a.allowed_origins:
                 options["allowed_origins"] = [o.strip() for o in a.allowed_origins.split(",") if o.strip()]
             if a.backend == "mrmem":

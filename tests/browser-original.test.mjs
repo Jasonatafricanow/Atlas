@@ -82,7 +82,7 @@ test('Original full Atlas: archive lenses, real native runtime and sealed folio'
   await evaluate('document.querySelector("[data-l=native]").click()');
   await wait('!!document.getElementById("model-read")');
   await evaluate('document.getElementById("native-q").value="private";document.getElementById("model-read").click()');
-  await wait('document.getElementById("model-read-result").textContent.includes("部分模型读出")');
+  await wait('document.getElementById("model-read-result").textContent.includes("当前证据不足")');
   assert.equal(await evaluate('document.getElementById("model-read-result").textContent.includes("fiction-private-claim")'),false);
   await evaluate('document.getElementById("priv").checked=true;document.getElementById("priv").dispatchEvent(new Event("change"))');
   await wait('document.getElementById("native-q")?.value===""');

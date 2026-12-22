@@ -75,9 +75,17 @@ class RunnerTests(unittest.TestCase):
             schema = argv[argv.index('--json-schema') + 1]
             if name == 'grok':
                 self.assertEqual(json.loads(schema)['type'], 'object')
+                self.assertNotIn('--always-approve', argv)
             else:
                 self.assertEqual(Path(schema), path / 'output.schema.json')
+                self.assertNotIn('--dangerously-skip-permissions', argv)
+                self.assertNotIn('accept-edits', argv)
         self.assertTrue(all(r['state'] == 'pending' for r in self.queue.list()))
+        # Explicit opt-in still available when operator configures allow_unsafe_permissions=True
+        agy_opt = run(self.queue, 'agy', {'runners': {'agy': {'allow_unsafe_permissions': True}}}, print_cmd=True)[0]
+        self.assertIn('--dangerously-skip-permissions', agy_opt)
+        grok_opt = run(self.queue, 'grok', {'runners': {'grok': {'allow_unsafe_permissions': True}}}, print_cmd=True)[0]
+        self.assertIn('--always-approve', grok_opt)
         with self.assertRaises(ValueError):
             run(self.queue, 'cmd', {})
 
@@ -123,8 +131,8 @@ class ResolveTests(unittest.TestCase):
         self.assertTrue(Path(argv[0]).is_absolute())
         self.assertEqual(argv[-1], '-V')
 
-    def test_cmd_shim_is_wrapped(self):
-        import os, sys
+    def test_cmd_shim_never_uses_cmd_exe_and_unwraps_npm_shim(self):
+        import os
         with tempfile.TemporaryDirectory() as d:
             name = 'atlasfake'
             shim = Path(d) / (name + ('.cmd' if os.name == 'nt' else ''))
@@ -133,14 +141,31 @@ class ResolveTests(unittest.TestCase):
             old = os.environ['PATH']
             os.environ['PATH'] = d + os.pathsep + old
             try:
-                argv = resolve_program([name, 'x'])
+                if os.name == 'nt':
+                    # Raw batch shim must fail closed instead of passing argv to cmd.exe /c
+                    with self.assertRaises(ValueError):
+                        resolve_program([name, 'x&calc'])
+
+                    # npm-style JS .cmd shim unwraps directly to [node, script.js, ...] without cmd.exe
+                    js_dir = Path(d) / 'node_modules' / 'fakecli'
+                    js_dir.mkdir(parents=True)
+                    js_script = js_dir / 'cli.js'
+                    js_script.write_text('console.log("ok");\n', encoding='utf-8')
+                    npm_shim = Path(d) / 'atlasnpm.cmd'
+                    npm_shim.write_text(
+                        '@ECHO off\n"%_prog%" "%dp0%\\node_modules\\fakecli\\cli.js" %*\n',
+                        encoding='utf-8',
+                    )
+                    argv = resolve_program(['atlasnpm', '--flag', 'a&b'])
+                    self.assertNotIn('/c', argv)
+                    self.assertFalse(Path(argv[0]).name.lower().startswith('cmd'))
+                    self.assertEqual(Path(argv[1]).resolve(), js_script.resolve())
+                    self.assertEqual(argv[2:], ['--flag', 'a&b'])
+                else:
+                    argv = resolve_program([name, 'x'])
+                    self.assertEqual(argv, [str(shim), 'x'])
             finally:
                 os.environ['PATH'] = old
-            if os.name == 'nt':
-                self.assertEqual([argv[-2].lower(), argv[-1]], [str(shim).lower(), 'x'])
-                self.assertIn('/c', argv)
-            else:
-                self.assertEqual(argv, [str(shim), 'x'])
 
     def test_missing_program(self):
         with self.assertRaises(FileNotFoundError):
@@ -192,3 +217,12 @@ class ModelArgsTest(__import__("unittest").TestCase):
         self.assertEqual(model_args("agy", {"runners": {"agy": {"model": "flash-low"}}}), ["--model", "flash-low"])
         self.assertEqual(model_args("codex", {}, "mini", "low"), ["-m", "mini", "-c", "model_reasoning_effort=low"])
         self.assertEqual(model_args("cmd", {}, "x", "y"), [])
+
+    def test_rejects_unsafe_model_and_effort_values(self):
+        from atlas.tasks.runners import model_args
+        for bad_model in ("--inject", "m;calc", "m&whoami", "m|cat", "m\necho", "m space", "$(id)"):
+            with self.assertRaises(ValueError, msg=bad_model):
+                model_args("grok", {}, model=bad_model)
+        for bad_effort in ("-x", "low;id", "high&calc", "med space", "high\nfoo"):
+            with self.assertRaises(ValueError, msg=bad_effort):
+                model_args("codex", {}, effort=bad_effort)

@@ -116,6 +116,52 @@ class NativeProjectionTests(unittest.TestCase):
         forgotten_res = self.reader.search({"q": "forgotten"})["items"][0]
         self.assertNotIn("raw_source", forgotten_res)
 
+    def test_sensitive_records_withheld_server_side_by_default(self):
+        self.mock_server.add_message(
+            record_id="r2", user_id="fiction-user", session_id="s", content="公开观察记录", time_given=True, occurred_at="2026-01-05T10:00:00+00:00"
+        )
+        self.mock_server.add_memory(
+            memory_id="m2", user_id="fiction-user", content="公开记忆", source_record_ids=["r2"], supports_memory_ids=["m"]
+        )
+        self.mock_server.add_segment(
+            user_id="fiction-user", thread_id="thread-sens", summary="含敏感段", last_seq=5, member_ids=["m", "m2"]
+        )
+        self._write_precision([("r", "2024-01-01", "day", "private session", "legacy_quote_extract", 1)])
+        self.mock_server.search_hits = [
+            {"id": "raw:r", "content": "sensitive hit", "score": 0.9},
+            {"id": "raw:r2", "content": "public hit", "score": 0.8},
+        ]
+
+        # Default (sensitive omitted or 0): sensitive memory, segment, relation, source, search hit, evidence withheld
+        self.assertEqual([i["id"] for i in self.reader.catalog({})["items"]], ["m2"])
+        self.assertEqual(self.reader.catalog({})["total"], 1)
+        self.assertEqual([i["id"] for i in self.reader.overview({})["items"]], ["m2"])
+        self.assertEqual(self.reader.overview({})["segments"], [])
+        self.assertEqual([i["id"] for i in self.reader.history({})["items"]], ["m2"])
+        self.assertEqual([i["id"] for i in self.reader.sources({})["items"]], ["r2"])
+        self.assertEqual([i["id"] for i in self.reader.search({"q": "hit"})["items"]], ["raw:r2"])
+        self.assertEqual(self.reader.products({})["semantic_relations"], [])
+        self.assertEqual(self.reader.products({})["memory_threads"], [])
+        self.assertFalse(self.reader.graph({})["available"])
+        with self.assertRaises(KeyError):
+            self.reader.detail({"id": "m"})
+        with self.assertRaises(KeyError):
+            self.reader.evidence({"id": "m", "index": "0", "fingerprint": self.fp})
+        with self.assertRaises(KeyError):
+            self.reader.raw_evidence({"id": "r", "fingerprint": self.fp})
+        with self.assertRaises(KeyError):
+            self.reader.raw_evidence({"id": "r", "fingerprint": "wrong-fp"})
+
+        # Explicit sensitive=1 reveals sensitive records and labels them
+        self.assertEqual(self.reader.catalog({"sensitive": "1"})["total"], 2)
+        self.assertEqual(len(self.reader.overview({"sensitive": "1"})["segments"]), 1)
+        self.assertEqual(len(self.reader.search({"q": "hit", "sensitive": "1"})["items"]), 2)
+        self.assertTrue(self.reader.detail({"id": "m", "sensitive": "1"})["sensitive"])
+        self.assertTrue(self.reader.evidence({"id": "m", "index": "0", "fingerprint": self.fp, "sensitive": "1"})["sensitive"])
+        self.assertTrue(self.reader.raw_evidence({"id": "r", "fingerprint": self.fp, "sensitive": "1"})["sensitive"])
+        self.assertTrue(self.reader.graph({"sensitive": "1"})["available"])
+        self.assertEqual(len(self.reader.products({"sensitive": "1"})["semantic_relations"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

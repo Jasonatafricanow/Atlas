@@ -75,7 +75,10 @@ class LegacyImportTests(unittest.TestCase):
                 source_record_ids=rec_ids,
             )
             reader = MrMemFull("fiction-user", service, data_dir=state_dir)
-            rows = reader.sources({})["items"]
+            default_rows = reader.sources({})["items"]
+            self.assertEqual(len(default_rows), 2)
+            self.assertFalse(any(r["sensitive"] for r in default_rows))
+            rows = reader.sources({"sensitive": "1"})["items"]
             self.assertEqual(len(rows), 3)
             self.assertEqual(rows[0]["session_id"], rows[2]["session_id"])
             self.assertNotEqual(rows[0]["session_id"], rows[1]["session_id"])

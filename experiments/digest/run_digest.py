@@ -7,7 +7,7 @@ import argparse, collections, concurrent.futures as cf, json, os, pathlib, rando
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
 sys.path.insert(0, str(HERE))
-from atlas.tasks.runners import extract_json  # noqa: E402
+from atlas.tasks.runners import extract_json, resolve_program  # noqa: E402
 import validate as V  # noqa: E402
 
 GROK = ["grok", "-m", "grok-4.7-build-fast", "--reasoning-effort", "low"]
@@ -54,7 +54,7 @@ def point(D, sid):
                                              for e in s.get("evidence") or []]}
 
 
-def run_task(kind, task_dir, schema_name, prompt, runner="grok"):
+def run_task(kind, task_dir, schema_name, prompt, runner="grok", *, allow_unsafe_approve=False):
     if sum(CALLS.values()) >= MAX_CALLS:
         raise RuntimeError("call budget exhausted")
     task_dir.mkdir(parents=True, exist_ok=True)
@@ -66,11 +66,16 @@ def run_task(kind, task_dir, schema_name, prompt, runner="grok"):
         out.unlink()
     if runner == "grok":
         argv = [tool("grok")] + GROK[1:] + ["--prompt-file", str(task_dir / "PROMPT.md"), "--cwd", str(task_dir),
-                                            "--output-format", "json", "--json-schema", schema, "--always-approve"]
+                                            "--output-format", "json", "--json-schema", schema]
+        if allow_unsafe_approve:
+            argv.append("--always-approve")
     else:
         argv = [tool("agy")] + AGY[1:] + ["-p", f"Read PROMPT.md in {task_dir} and follow it exactly.", "--output-format", "json",
-                                          "--json-schema", str(task_dir / "output.schema.json"), "--mode", "accept-edits",
-                                          "--dangerously-skip-permissions", "--add-dir", str(task_dir), "--print-timeout", "900s"]
+                                          "--json-schema", str(task_dir / "output.schema.json"), "--mode", "plan",
+                                          "--add-dir", str(task_dir), "--print-timeout", "900s"]
+        if allow_unsafe_approve:
+            argv.append("--dangerously-skip-permissions")
+    argv = resolve_program(argv)
     CALLS[f"{runner}:{kind}"] += 1
     r = subprocess.run(argv, cwd=task_dir, capture_output=True, timeout=1200)
     (task_dir / "runner.log").write_bytes(r.stderr[-4000:])
