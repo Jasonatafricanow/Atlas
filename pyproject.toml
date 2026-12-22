@@ -21,6 +21,7 @@ atlas = "atlas.cli:main"
 packages = ["atlas"]
 artifacts = [
   "atlas/schemas/*.json",
+  "atlas/schemas/digest/*.json",
   "atlas/templates/*.txt",
 ]
 

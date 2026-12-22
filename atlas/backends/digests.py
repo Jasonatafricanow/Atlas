@@ -1,5 +1,6 @@
 """Request-scoped, read-only access to validated digest experiment outputs."""
 import hashlib
+import importlib.resources
 import json
 import logging
 import re
@@ -7,12 +8,20 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from experiments.digest.validate import lint_digest, normalize_sentence, validate_digest
+from .digest_validate import lint_digest, normalize_sentence, validate_digest
 from ..tasks.validate import check_schema
 from ..web_data import connect
 
 LOG = logging.getLogger(__name__)
-SCHEMAS = Path(__file__).resolve().parents[2] / "experiments/digest/schemas"
+SCHEMAS = Path(__file__).resolve().parents[1] / "schemas" / "digest"
+
+
+def load_schema(name):
+    return json.loads(
+        importlib.resources.files("atlas")
+        .joinpath("schemas", "digest", name)
+        .read_text(encoding="utf-8-sig")
+    )
 
 
 def read_json(path):
@@ -52,9 +61,9 @@ class DigestSource:
         except (sqlite3.Error, OSError, ValueError):
             LOG.info("Digest corpus unavailable")
             return
-        self.sentence_schema = read_json(SCHEMAS / "digest.schema.json")["properties"]["sentences"]["items"]
+        self.sentence_schema = load_schema("digest.schema.json")["properties"]["sentences"]["items"]
         merged = read_json(self.root / "A_merged.json")
-        merge_schema = read_json(SCHEMAS / "merge_lines.schema.json")
+        merge_schema = load_schema("merge_lines.schema.json")
         if merged is not None and not check_schema(merged, merge_schema):
             members = [lid for m in merged["merged"] for lid in m["member_line_ids"]]
             lines = {l["line_id"]: l for l in rows["lines"]}
