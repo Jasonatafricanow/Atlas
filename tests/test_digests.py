@@ -279,6 +279,38 @@ class DigestTests(unittest.TestCase):
         self.assertEqual(source.for_line('fiction-line-0')['validation']['valid'], 4)
         self.assertEqual(source.evidence(dict(kind='digest_line',id='fiction-line-0',doc_id='fiction-doc-0',quote='先在 小花圃试种'))['quote'], '先在小花圃试种')
 
+    def test_backends_and_digest_schemas_have_no_experiments_dependency(self):
+        import subprocess
+        import sys
+        script = "\n".join([
+            "import importlib, pathlib, pkgutil, sys",
+            "class BlockExperiments:",
+            "    def find_spec(self, fullname, path=None, target=None):",
+            "        if fullname == 'experiments' or fullname.startswith('experiments.'):",
+            "            raise ModuleNotFoundError(\"No module named 'experiments'\")",
+            "sys.meta_path.insert(0, BlockExperiments())",
+            "import atlas.backends as backends",
+            "mods = [m.name for m in pkgutil.iter_modules(backends.__path__, 'atlas.backends.')]",
+            "assert 'atlas.backends.digests' in mods",
+            "for name in mods:",
+            "    importlib.import_module(name)",
+            "import atlas.backends.digests as digests",
+            "assert 'experiments' not in digests.SCHEMAS.parts",
+            "for schema_name in ('digest.schema.json', 'merge_lines.schema.json', 'spotcheck.schema.json'):",
+            "    assert digests.load_schema(schema_name)['type'] == 'object'",
+            "sample = {'sentences': [",
+            "    {'section': 'what', 'text': 'Widget note.', 'evidence': [{'doc_id': 'd1', 'quote': 'widget'}]},",
+            "    {'section': 'view', 'stance': '观察', 'text': 'Watching widget.', 'evidence': [{'doc_id': 'd1', 'quote': 'widget'}]},",
+            "    {'section': 'evolution', 'text': 'Noted.', 'evidence': [{'doc_id': 'd1', 'quote': 'widget'}]},",
+            "    {'section': 'record', 'outcome': 'unknown', 'text': 'Pending.', 'evidence': [{'doc_id': 'd1', 'quote': 'widget'}]},",
+            "]}",
+            "errs, per = digests.validate_digest(sample, {'d1': 'A fictional widget note.'})",
+            "assert errs == [] and all(ok for _, ok, _ in per)",
+            "assert not any(m == 'experiments' or m.startswith('experiments.') for m in sys.modules)",
+        ])
+        proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
