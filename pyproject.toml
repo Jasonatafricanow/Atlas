@@ -36,3 +36,15 @@ include = [
   "LICENSE",
   "pyproject.toml",
 ]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["atlas", "tests", "tools", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "BLE001", "C901"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
