@@ -1,6 +1,7 @@
 """Loopback-first, read-only UI server. Runtime data is never served as a file."""
 from __future__ import annotations
 
+import hmac
 import importlib.resources
 import json
 import os
@@ -30,29 +31,66 @@ def _parse_csv_env(name: str) -> set[str]:
     return {item.strip() for item in os.environ.get(name, "").split(",") if item.strip()}
 
 
+class AtlasHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+
 class Handler(BaseHTTPRequestHandler):
+    timeout = 15
+
     def log_message(self, *args):
         pass  # URLs can contain private search terms; never log requests.
 
-    def reply(self, status, body, mime="application/json; charset=utf-8"):
+    def reply(self, status, body, mime="application/json; charset=utf-8", extra_headers=None, allow_inline_style_attr=False):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        style_policy = "style-src 'self' 'unsafe-inline'" if self.server.full_app else "style-src 'self'"
+        style_policy = (
+            "style-src 'self'; style-src-elem 'self'; style-src-attr 'unsafe-inline'"
+            if allow_inline_style_attr
+            else "style-src 'self'"
+        )
         self.send_header(
             "Content-Security-Policy",
             "default-src 'none'; script-src 'self'; "
             + style_policy
             + "; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
         )
+        if extra_headers:
+            for key, value in extra_headers.items():
+                self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
 
     def error(self, code):
         self.reply(code, json.dumps({"error": code}).encode())
+
+    def _unauthorized(self):
+        self.reply(
+            401,
+            json.dumps({"error": 401}).encode(),
+            extra_headers={"WWW-Authenticate": 'Bearer realm="atlas"'},
+        )
+
+    def _check_auth(self) -> bool:
+        token = getattr(self.server, "auth_token", None)
+        if not token:
+            return True
+        header = self.headers.get("Authorization", "")
+        scheme, _, provided = header.partition(" ")
+        if scheme.lower() != "bearer" or not provided.strip():
+            self._unauthorized()
+            return False
+        if not hmac.compare_digest(
+            provided.strip().encode("utf-8"),
+            token.encode("utf-8"),
+        ):
+            self._unauthorized()
+            return False
+        return True
 
     def _allowed_hosts(self) -> set[str]:
         port = self.server.server_port
@@ -78,12 +116,17 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin and origin not in self._allowed_origins():
             return self.error(403)
+        if not self._check_auth():
+            return
         url = urlsplit(self.path)
         try:
             if url.path.startswith("/api/"):
                 params = {k: v[-1] for k, v in parse_qs(url.query).items()}
                 if self.server.full_app:
-                    result = self.server.full_app.get(url.path[5:], params)
+                    allow_csrf = (not getattr(self.server, "allow_non_loopback", False)) or bool(
+                        getattr(self.server, "auth_token", None)
+                    )
+                    result = self.server.full_app.get(url.path[5:], params, allow_csrf_token=allow_csrf)
                     return self.reply(200, json.dumps(result, ensure_ascii=False).encode())
                 if self.server.mrmem_user:
                     from .backends.mrmem_reader import MrMemReader
@@ -114,7 +157,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.error(404)
             asset = self.server.web_dir / path
             mime = {".html": "text/html", ".css": "text/css", ".js": "text/javascript"}[asset.suffix]
-            self.reply(200, asset.read_bytes(), mime + "; charset=utf-8")
+            allow_inline_attr = bool(self.server.full_app) and path == "original.html"
+            self.reply(200, asset.read_bytes(), mime + "; charset=utf-8", allow_inline_style_attr=allow_inline_attr)
         except KeyError:
             self.error(404)
         except (ValueError, TypeError, IndexError):
@@ -125,13 +169,21 @@ class Handler(BaseHTTPRequestHandler):
             self.error(503)
 
     def do_POST(self):
+        host = self.headers.get("Host", "")
+        if host not in self._allowed_hosts() or self.headers.get("Sec-Fetch-Site") == "cross-site":
+            return self.error(403)
+        if not self._check_auth():
+            return
         full = self.server.full_app
         if not full:
             return self.error(405)
+        provided_csrf = self.headers.get("X-Atlas-Token") or ""
         if (
             self.headers.get("Origin") not in self._allowed_origins()
-            or self.headers.get("X-Atlas-Token") != full.token
-            or self.headers.get("Sec-Fetch-Site") == "cross-site"
+            or not hmac.compare_digest(
+                provided_csrf.encode("utf-8"),
+                full.token.encode("utf-8"),
+            )
         ):
             return self.error(403)
         try:
@@ -141,7 +193,9 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
                 return self.error(400)
-            result = full.post(urlsplit(self.path).path.removeprefix("/api/"), body)
+            url = urlsplit(self.path)
+            params = {k: v[-1] for k, v in parse_qs(url.query).items()}
+            result = full.post(url.path.removeprefix("/api/"), body, params=params)
             return self.reply(200, json.dumps(result, ensure_ascii=False).encode())
         except PermissionError:
             self.error(403)
@@ -153,6 +207,8 @@ class Handler(BaseHTTPRequestHandler):
             self.error(503)
 
     def reject_write(self):
+        if not self._check_auth():
+            return
         self.error(405)
 
     do_PUT = do_DELETE = do_PATCH = do_OPTIONS = reject_write
@@ -177,9 +233,15 @@ def create_server(
     allow_non_loopback=False,
     allowed_origins=None,
     allowed_hosts=None,
+    auth_token=None,
 ):
     if not allow_non_loopback and host not in ("127.0.0.1", "localhost"):
         raise ValueError("serve binds to loopback only (pass --allow-non-loopback to override)")
+    resolved_token = (
+        os.environ.get("ATLAS_AUTH_TOKEN", "") if auth_token is None else auth_token
+    ).strip()
+    if allow_non_loopback and not resolved_token:
+        raise ValueError("--allow-non-loopback requires ATLAS_AUTH_TOKEN or --auth-token")
 
     from .backends.mrmem_search import MrMemService
     search_service = mrmem_service if mrmem_service is not None else (
@@ -219,12 +281,14 @@ def create_server(
         )
 
     bind_host = host if allow_non_loopback else "127.0.0.1"
-    server = ThreadingHTTPServer((bind_host, port), Handler)
+    server = AtlasHTTPServer((bind_host, port), Handler)
     server.data_dir = Path(data_dir).resolve() if data_dir else None
     server.full_app = full
     server.mrmem_user = mrmem_user
     server.mrmem_search = search_service
     server.backend_factory = partial(backend_factory, digest_dir=digest_dir) if digest_dir else backend_factory
+    server.auth_token = resolved_token or None
+    server.allow_non_loopback = bool(allow_non_loopback)
 
     hosts = _parse_csv_env("ATLAS_ALLOWED_HOSTS")
     if allowed_hosts:
@@ -274,6 +338,7 @@ def serve(
     allow_non_loopback=False,
     allowed_origins=None,
     allowed_hosts=None,
+    auth_token=None,
 ):
     with create_server(
         data_dir,
@@ -291,6 +356,7 @@ def serve(
         allow_non_loopback=allow_non_loopback,
         allowed_origins=allowed_origins,
         allowed_hosts=allowed_hosts,
+        auth_token=auth_token,
     ) as server:
         display_host = host if allow_non_loopback else "127.0.0.1"
         print(f"ATLAS: http://{display_host}:{server.server_port}", flush=True)

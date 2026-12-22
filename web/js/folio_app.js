@@ -32,7 +32,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function clone(o) { return JSON.parse(JSON.stringify(o)); }
@@ -292,12 +293,12 @@
       vers = '<div class="vers" role="tablist">' + entry.versions.map(function (v) {
         var label = v.n === 1 ? "第一版 · 原文" : ("第" + v.n + "版 · " + v.author);
         return '<button type="button" class="ver' + (v.n === pick ? " on" : "") + '" data-action="set-rev" data-id="' +
-          esc(entry.id) + '" data-rev="' + v.n + '">' + esc(label) + "</button>";
+          esc(entry.id) + '" data-rev="' + esc(v.n) + '">' + esc(label) + "</button>";
       }).join("") + "</div>";
       if (pick > 1) {
         var v = entry.versions[pick - 1];
         var ops = v.diff_from_original || Folio.diffOps(v1.text, v.text);
-        vers += '<section class="diffbox"><header><h3>第 ' + pick + ' 版不替换原文</h3><p>' + esc(v.note || "") +
+        vers += '<section class="diffbox"><header><h3>第 ' + esc(pick) + ' 版不替换原文</h3><p>' + esc(v.note || "") +
           '</p></header><div class="revtext">' + esc(v.text) + '</div><div class="legend"><span class="del">原文里有、这一版拿掉的</span><span class="ins">这一版添上的</span></div><div class="diff">' +
           diffHtml(ops) + "</div></section>";
       }
@@ -354,7 +355,7 @@
       }).join("") + "</div>";
     document.getElementById("margin").innerHTML =
       '<p class="kicker">著录</p><div class="src"><p>' + esc(src.session || "本机") + " · " + esc(kind) + "</p>" +
-      '<p class="mono break">' + esc(src.file || "不来自摘录") + (src.line ? " · 行 " + src.line : "") + "</p>" +
+      '<p class="mono break">' + esc(src.file || "不来自摘录") + (src.line ? " · 行 " + esc(src.line) : "") + "</p>" +
       "<p>第一版作者 " + esc(Folio.originalOf(entry).author) + " · 出处 " + esc(Folio.originalOf(entry).origin) + "</p></div>" +
       '<p class="kicker">笺注</p><p class="quiet">红圈数字和细线是同一处。点一句，或点右边的注，两边一起亮。</p>' + layers + cards +
       '<form class="composer" data-action="save-note" data-id="' + esc(entry.id) + '"><label class="field"><span>写在边上，不进原文</span>' +

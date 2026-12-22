@@ -39,6 +39,18 @@ class FolioStore:
             seen.add(identifier)
             if not isinstance(entry.get('versions'),list) or not entry['versions']:
                 raise ValueError('sealed versions required')
+            for version in entry['versions']:
+                if not isinstance(version, dict):
+                    raise ValueError('version object required')
+                if 'n' in version and (type(version['n']) is not int or version['n'] < 1):
+                    raise ValueError('version n must be a positive integer')
+            source = entry.get('source')
+            if source is not None:
+                if not isinstance(source, dict):
+                    raise ValueError('entry source must be an object')
+                if 'line' in source and source['line'] is not None:
+                    if type(source['line']) is not int or source['line'] < 0:
+                        raise ValueError('source.line must be a non-negative integer')
             original = entry['versions'][0]
             if not isinstance(original,dict) or not isinstance(original.get('text'),str): raise ValueError('original text required')
             sha = hashlib.sha256(original['text'].encode()).hexdigest()

@@ -18,7 +18,16 @@ def sqlite_readonly_uri(path: Path) -> str:
     return path.resolve().as_uri() + "?mode=ro"
 
 
+def _include_sensitive(params: dict[str, Any] | None) -> bool:
+    if not params:
+        return False
+    val = params.get("sensitive")
+    return val is True or str(val) == "1"
+
+
 class MrMemFull(MrMemReader):
+    def _has_precision_db(self) -> bool:
+        return self.data_dir is not None and (self.data_dir / "atlas_precision.sqlite").is_file()
     def precision(self, record_id: str) -> dict[str, Any]:
         if self.data_dir is None:
             return {}
@@ -67,6 +76,7 @@ class MrMemFull(MrMemReader):
         return item
 
     def overview(self, params: dict[str, Any]) -> dict[str, Any]:
+        include_sensitive = _include_sensitive(params)
         result = super().overview(params)
         sensitive_by_id: dict[str, bool] = {
             item["id"]: bool(item.get("sensitive", False)) for item in result["items"]
@@ -90,11 +100,38 @@ class MrMemFull(MrMemReader):
                 )
         for seg in result["segments"]:
             seg["sensitive"] = any(sensitive_by_id.get(mid, False) for mid in seg["member_ids"])
+        if not include_sensitive:
+            visible_items = [item for item in result["items"] if not item.get("sensitive")]
+            visible_segments = [seg for seg in result["segments"] if not seg.get("sensitive")]
+            if len(visible_items) != len(result["items"]):
+                result["memory_count"] = max(
+                    0, result["memory_count"] - (len(result["items"]) - len(visible_items))
+                )
+            if len(visible_segments) != len(result["segments"]):
+                result["segment_count"] = max(
+                    0, result["segment_count"] - (len(result["segments"]) - len(visible_segments))
+                )
+            result["items"] = visible_items
+            result["segments"] = visible_segments
         return result
 
     def catalog(self, params: dict[str, Any]) -> dict[str, Any]:
+        include_sensitive = _include_sensitive(params)
         offset = max(0, int(params.get("offset", 0)))
         limit = min(100, max(1, int(params.get("limit", 50))))
+        if not include_sensitive and self._has_precision_db():
+            all_mems = self.service.export_all_memories(self.user_id, active_only=True)
+            visible = []
+            for mem in all_mems:
+                item = self._enrich_memory_fields(self._project_item(mem), mem)
+                if not item.get("sensitive"):
+                    visible.append(item)
+            return {
+                "items": visible[offset : offset + limit],
+                "total": len(visible),
+                "offset": offset,
+                "limit": limit,
+            }
         resp = self.service.export_memories(
             self.user_id,
             active_only=True,
@@ -106,6 +143,8 @@ class MrMemFull(MrMemReader):
             self._enrich_memory_fields(self._project_item(mem), mem)
             for mem in (resp.get("data") or [])
         ]
+        if not include_sensitive:
+            items = [item for item in items if not item.get("sensitive")]
         return {
             "items": items,
             "total": int(resp.get("total", len(items))),
@@ -114,6 +153,7 @@ class MrMemFull(MrMemReader):
         }
 
     def detail(self, params: dict[str, Any]) -> dict[str, Any]:
+        include_sensitive = _include_sensitive(params)
         mem_id = params["id"]
         resp = self.service.export_memories(
             self.user_id,
@@ -127,11 +167,57 @@ class MrMemFull(MrMemReader):
             raise KeyError("memory unavailable")
         mem = rows[0]
         item = self._enrich_memory_fields(self._project_item(mem), mem)
-        item["segments"] = [self._project_segment(s) for s in (mem.get("segments") or [])]
+        if item.get("sensitive") and not include_sensitive:
+            raise KeyError("memory unavailable")
+        segments = [self._project_segment(s) for s in (mem.get("segments") or [])]
+        if not include_sensitive and segments and self._has_precision_db():
+            member_ids = list(
+                dict.fromkeys(
+                    mid
+                    for seg in segments
+                    for mid in seg.get("member_ids", [])
+                    if mid != mem_id
+                )
+            )
+            sensitive_members: set[str] = set()
+            if member_ids:
+                extra = self.service.export_memories(
+                    self.user_id,
+                    memory_ids=member_ids,
+                    active_only=True,
+                    limit=min(200, len(member_ids)),
+                )
+                for other in extra.get("data") or []:
+                    if self._project_item(other).get("sensitive"):
+                        sensitive_members.add(other["memory_id"])
+            segments = [
+                seg
+                for seg in segments
+                if not any(mid in sensitive_members for mid in seg.get("member_ids", []))
+            ]
+        item["segments"] = segments
         return item
 
     def history(self, params: dict[str, Any]) -> dict[str, Any]:
+        include_sensitive = _include_sensitive(params)
         offset = max(0, int(params.get("offset", 0)))
+        if not include_sensitive and self._has_precision_db():
+            all_mems = self.service.export_all_memories(self.user_id, active_only=False)
+            visible = [
+                {
+                    "id": m["memory_id"],
+                    "lifecycle": m["lifecycle"],
+                    "known_at": m.get("known_at"),
+                }
+                for m in all_mems
+                if not self._project_item(m).get("sensitive")
+            ]
+            return {
+                "items": visible[offset : offset + 100],
+                "total": len(visible),
+                "offset": offset,
+                "limit": 100,
+            }
         resp = self.service.export_memories(
             self.user_id,
             active_only=False,
@@ -154,19 +240,28 @@ class MrMemFull(MrMemReader):
         }
 
     def evidence(self, params: dict[str, Any]) -> dict[str, Any]:
+        include_sensitive = _include_sensitive(params)
         result = super().evidence(params)
         meta = self.precision(result["ref"]["record_id"])
+        is_sensitive = bool(meta.get("sensitive"))
+        if is_sensitive and not include_sensitive:
+            raise KeyError("evidence unavailable")
         if meta.get("precision") == "day" and meta.get("source_date"):
             result["ts"] = meta["source_date"]
         result.update(
             source_kind=meta.get("source_kind"),
             time_precision=meta.get("precision"),
-            sensitive=bool(meta.get("sensitive")),
+            sensitive=is_sensitive,
         )
         return result
 
     def raw_evidence(self, params: dict[str, Any]) -> dict[str, Any]:
+        include_sensitive = _include_sensitive(params)
         record_id = params["id"]
+        meta = self.precision(record_id)
+        is_sensitive = bool(meta.get("sensitive"))
+        if is_sensitive and not include_sensitive:
+            raise KeyError("source unavailable")
         expected_fp = params.get("fingerprint")
         expected_map = {record_id: expected_fp} if expected_fp else None
         resp = self.service.export_evidence(
@@ -177,7 +272,6 @@ class MrMemFull(MrMemReader):
         rows = resp.get("data") or []
         if rows:
             ev = rows[0]
-            meta = self.precision(record_id)
             ref = {
                 "source_namespace": "aml",
                 "session_id": ev["session_id"],
@@ -197,7 +291,7 @@ class MrMemFull(MrMemReader):
                 "verification": ev.get("verification", "source_fingerprint_matched"),
                 "source_kind": meta.get("source_kind"),
                 "time_precision": meta.get("precision"),
-                "sensitive": bool(meta.get("sensitive")),
+                "sensitive": is_sensitive,
             }
 
         # Distinguish fingerprint mismatch (409 ValueError) from missing/forbidden/forgotten (404 KeyError).
@@ -208,6 +302,7 @@ class MrMemFull(MrMemReader):
         raise KeyError("source unavailable")
 
     def search(self, params: dict[str, Any]) -> dict[str, Any]:
+        include_sensitive = _include_sensitive(params)
         result, visible_by_id = self._search_with_context(params)
         sensitive_by_id: dict[str, bool] = {
             mid: bool(self._project_item(mem).get("sensitive", False))
@@ -234,9 +329,12 @@ class MrMemFull(MrMemReader):
             item["raw_source"] = {"id": record_id, "fingerprint": ev["fingerprint"]}
             item["ts"] = ts
             item["sensitive"] = item["sensitive"] or bool(meta.get("sensitive"))
+        if not include_sensitive:
+            result["items"] = [item for item in result["items"] if not item.get("sensitive")]
         return result
 
     def sources(self, params: dict[str, Any]) -> dict[str, Any]:
+        include_sensitive = _include_sensitive(params)
         offset = max(0, int(params.get("offset", 0)))
         limit = 50
         all_mems = self.service.export_all_memories(self.user_id, active_only=True)
@@ -247,6 +345,8 @@ class MrMemFull(MrMemReader):
                 rid = ref.get("record_id")
                 if rid and rid not in seen:
                     seen.add(rid)
+                    if not include_sensitive and bool(self.precision(rid).get("sensitive")):
+                        continue
                     ordered_refs.append(ref)
         total = len(ordered_refs)
         page_refs = ordered_refs[offset : offset + limit]
@@ -287,6 +387,7 @@ class MrMemFull(MrMemReader):
         return {"items": items, "total": total, "offset": offset, "limit": limit}
 
     def products(self, params: dict[str, Any]) -> dict[str, Any]:
+        include_sensitive = _include_sensitive(params)
         all_mems = self.service.export_all_memories(self.user_id, active_only=True)
         all_segs = self.service.export_all_segments(self.user_id)
         visible = {m["memory_id"] for m in all_mems}
@@ -334,6 +435,10 @@ class MrMemFull(MrMemReader):
                 }
             )
 
+        if not include_sensitive:
+            semantic_relations = [rel for rel in semantic_relations if not rel["sensitive"]]
+            memory_threads = [thr for thr in memory_threads if not thr["sensitive"]]
+
         return {
             "semantic_relations": semantic_relations,
             "memory_threads": memory_threads,
@@ -341,8 +446,18 @@ class MrMemFull(MrMemReader):
         }
 
     def graph(self, params: dict[str, Any]) -> dict[str, Any]:
+        include_sensitive = _include_sensitive(params)
         all_mems = self.service.export_all_memories(self.user_id, active_only=True)
         all_segs = self.service.export_all_segments(self.user_id)
+        projected = {m["memory_id"]: self._project_item(m) for m in all_mems}
+        if not include_sensitive:
+            private = {mid for mid, proj in projected.items() if proj.get("sensitive", False)}
+            all_mems = [m for m in all_mems if m["memory_id"] not in private]
+            all_segs = [
+                seg
+                for seg in all_segs
+                if not any(mid in private for mid in (seg.get("member_ids") or []))
+            ]
         visible_by_id = {m["memory_id"]: m for m in all_mems}
 
         thread_by_mem: dict[str, str] = {}
@@ -391,7 +506,7 @@ class MrMemFull(MrMemReader):
         nodes: list[dict[str, Any]] = []
         for mem in all_mems:
             mid = mem["memory_id"]
-            proj = self._project_item(mem)
+            proj = projected[mid]
             nodes.append(
                 {
                     "id": mid,

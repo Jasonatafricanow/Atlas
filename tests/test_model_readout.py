@@ -135,17 +135,23 @@ class ModelReadTests(unittest.TestCase):
                 CodexCli(self.root / "native-cache").complete("fictional native protocol").endswith("STOP: 1")
             )
 
-    def test_private_evidence_is_model_readable_and_labels_claims(self):
+    def test_private_evidence_is_withheld_by_default_and_labeled_when_opted_in(self):
         with closing(sqlite3.connect(self.root / "atlas_precision.sqlite")) as db:
             db.execute("CREATE TABLE atlas_source_precision(record_id TEXT PRIMARY KEY, sensitive INTEGER)")
             db.execute("INSERT INTO atlas_source_precision VALUES('r', 1)")
             db.commit()
-        result = self.readout.read("fiction")
+        hidden = self.readout.read("fiction")
+        self.assertEqual(self.completion.calls, 0)
+        self.assertTrue(hidden["insufficient_evidence"])
+        self.assertEqual(hidden["evidence_count"], 0)
+        self.assertEqual(self.reader.search({"q": "fiction"})["items"], [])
+
+        result = self.readout.read("fiction", sensitive=True)
         self.assertEqual(self.completion.calls, 1)
         self.assertTrue(result["evidence"][0]["sensitive"])
         self.assertTrue(result["claims"][0]["sensitive"])
         self.assertTrue(result["gaps_sensitive"])
-        self.assertTrue(self.reader.search({"q": "fiction"})["items"][0]["sensitive"])
+        self.assertTrue(self.reader.search({"q": "fiction", "sensitive": "1"})["items"][0]["sensitive"])
 
     def test_credentials_never_reach_model(self):
         sample_cred = "pass" + "word=fictional_val"

@@ -6,25 +6,35 @@ class ModelReadout:
     def __init__(self,reader,completion):
         self.reader=reader;self.completion=completion
 
-    def read(self,query):
+    def read(self,query,*,sensitive=False):
         if not isinstance(query,str) or not query.strip() or len(query)>4096:
             raise ValueError('a query of 1 to 4096 characters is required')
         from .tasks.guard import redact,FilterCounter
         if redact(query,FilterCounter())!=query:raise ValueError('query contains credentials')
-        found=self.reader.search({'q':query});evidence=[];seen=set();characters=0
+        sens_param={'sensitive':'1'} if sensitive else {}
+        found=self.reader.search({'q':query,**sens_param});evidence=[];seen=set();characters=0
         def add(reference):
             nonlocal characters
             if reference['id'] in seen or len(evidence)>=20:return
-            source=self.reader.raw_evidence(reference)
+            try:
+                source=self.reader.raw_evidence({**reference,**sens_param})
+            except KeyError:
+                return
+            if source.get('sensitive') and not sensitive:return
             if redact(source['quote'],FilterCounter())!=source['quote']:return
             if characters+len(source['quote'])>24000:return
             characters+=len(source['quote']);seen.add(reference['id'])
             evidence.append(dict(id='E'+str(len(evidence)+1),text=source['quote'],role=source['role'],
                 time=source['ts'],time_precision=source.get('time_precision'),source_kind=source.get('source_kind'),sensitive=source.get('sensitive',False),ref=source['ref']))
         for item in found['items']:
+            if item.get('sensitive') and not sensitive:continue
             if item.get('raw_source'):add(item['raw_source'])
             for identifier in item.get('memory_ids',[]):
-                memory=self.reader.detail({'id':identifier})
+                try:
+                    memory=self.reader.detail({'id':identifier,**sens_param})
+                except KeyError:
+                    continue
+                if memory.get('sensitive') and not sensitive:continue
                 for ref in memory['evidence']:add(dict(id=ref['record_id'],fingerprint=ref['fingerprint']))
         base=dict(model=self.completion.model,reasoning_effort=self.completion.effort,
                   evidence_count=len(evidence),retrieval_count=len(found['items']),evidence=evidence)
@@ -54,5 +64,5 @@ class ModelReadout:
         # Fingerprints are checked again after the potentially slow model invocation.
         for claim in answer['claims']:
             claim['sensitive']=any(e['sensitive'] for e in evidence if e['id'] in claim['citations'])
-        for source in evidence:self.reader.raw_evidence(dict(id=source['ref']['record_id'],fingerprint=source['ref']['fingerprint']))
+        for source in evidence:self.reader.raw_evidence(dict(id=source['ref']['record_id'],fingerprint=source['ref']['fingerprint'],**sens_param))
         return dict(base,claims=answer['claims'],insufficient_evidence=answer['insufficient_evidence'],gaps=answer['gaps'],gaps_sensitive=any(e['sensitive'] for e in evidence))

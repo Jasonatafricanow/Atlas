@@ -170,4 +170,50 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(headers["Cache-Control"], "no-store")
             self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
             self.assertIn("connect-src 'self'", headers["Content-Security-Policy"])
+            self.assertNotIn("'unsafe-inline'", headers["Content-Security-Policy"])
             self.assertTrue(body)
+
+    def test_handler_timeout_and_daemon_threads(self):
+        from atlas.server import Handler
+        self.assertEqual(Handler.timeout, 15)
+        self.assertTrue(self.server.daemon_threads)
+
+    def test_non_loopback_fails_closed_without_auth_token(self):
+        import os
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ATLAS_AUTH_TOKEN", None)
+            with self.assertRaises(ValueError):
+                create_server(self.root, host="0.0.0.0", port=0, allow_non_loopback=True)
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    main(["serve", "--data-dir", str(self.root), "--host", "0.0.0.0", "--allow-non-loopback"])
+                self.assertEqual(cm.exception.code, 2)
+
+    def test_auth_token_required_on_all_get_and_post_endpoints(self):
+        import secrets
+        op_bearer = secrets.token_urlsafe(16)
+        srv = create_server(self.root, host="127.0.0.1", port=0, allow_non_loopback=True, auth_token=op_bearer)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            def req(path, method="GET", headers=None):
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", srv.server_port)) as client:
+                    client.request(method, path, headers=headers or {})
+                    resp = client.getresponse()
+                    return resp.status, dict(resp.getheaders()), resp.read()
+
+            for path in ("/", "/app.html", "/api/home", "/api/lines"):
+                status, hdrs, _ = req(path)
+                self.assertEqual(status, 401, path)
+                self.assertIn("Bearer", hdrs.get("WWW-Authenticate", ""))
+                self.assertEqual(req(path, headers={"Authorization": "Bearer wrong"})[0], 401, path)
+                self.assertEqual(req(path, headers={"Authorization": "Bearer café"})[0], 401, path)
+                self.assertEqual(req(path, headers={"Authorization": f"Bearer {op_bearer}"})[0], 200, path)
+
+            self.assertEqual(req("/api/home", method="POST")[0], 401)
+            self.assertEqual(req("/api/home", method="POST", headers={"Authorization": "Bearer café"})[0], 401)
+            self.assertEqual(req("/api/home", method="POST", headers={"Authorization": f"Bearer {op_bearer}"})[0], 405)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join()
