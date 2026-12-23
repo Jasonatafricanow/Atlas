@@ -8,9 +8,9 @@
 **Turn a personal text archive into an evidence-gated map of how your judgments evolved over time — where every claim links directly to the exact source line, and hallucinated citations are rejected automatically.**
 
 <p align="center">
-  <img src="docs/images/atlas-demo.gif" width="880" alt="ATLAS UI v2 live demo: overview, judgment line evolution, evidence drilldown, entity index, and dark mode on fictional fixture data">
+  <img src="docs/images/atlas-demo.gif" width="880" alt="ATLAS full multi-lens live demo: editorial overview, Theme River SVG, dark force-directed cognitive graph, early-vs-recent consistency, SHA-256 hash-chained evidence vault, and Sealed Folio with margin notes">
 </p>
-<p align="center"><sub>Live capture of <code>atlas serve</code> running on the shipped fictional fixture (<code>examples/tasks_demo/seed_ui_v2.py</code>): overview, judgment-line evolution, source evidence, entity index, and dark mode — zero personal data.</sub></p>
+<p align="center"><sub>Live capture of the full multi-lens Atlas UI (<code>original.html</code> + <code>folio.html</code>) running on 100% fictional engineering notes: Review &amp; Theme River, dark force-directed Cognitive Graph, Early-vs-Recent Consistency, SHA-256 Evidence Vault, and Sealed Folio margin annotations — zero personal data.</sub></p>
 
 ---
 
@@ -22,7 +22,7 @@
 | **Updating a belief erases what you used to think** | **Auditable supersession & turning points.** Contradicted edges and merged entities stay retained with `status: superseded` and `valid_to` so you can trace *how* your thinking shifted. |
 | **Tightly coupled to one LLM vendor or API** | **Offline agent-friendly task queue.** Extraction, entity resolution, and clustering run as lease-locked tasks (`tasks claim` / `submit` / `merge`) that any local or cloud worker can fulfill idempotently. |
 | **Risk of leaking private notes in public code** | **Data-free by construction.** Zero personal data, adapters, or default data paths ship in this repo; `tools/leak_scan.py` guards commits and every GitHub push. |
-| **Static summaries can't inspect live memory stores** | **Read-only UI v2 + native `MR-Mem` reader.** Browse either local SQLite graphs or a live [`MR-Mem`](https://github.com/Jasonatafricanow/MR-Mem) service with light/dark themes and on-demand original evidence. |
+| **Static summaries can't inspect live memory stores** | **Multi-lens paper UI + Sealed Folio + native `MR-Mem` reader.** Browse Theme Rivers, dark force-directed co-occurrence graphs, SHA-256 Sealed Folios (`--archive-file` / `--folio-file`), or live [`MR-Mem`](https://github.com/Jasonatafricanow/MR-Mem) streams with on-demand source verification. |
 
 ---
 
@@ -79,7 +79,8 @@ Full M1/M2/M6 pipeline commands and container flags: [docs/PIPELINE_AND_MILESTON
 | [ARCHITECTURE.md](ARCHITECTURE.md) | One-page module map, data contracts, and known pitfalls |
 | [docs/PIPELINE_AND_MILESTONES.md](docs/PIPELINE_AND_MILESTONES.md) | Core concepts, private-repo pattern, M1/M2/M6 offline pipeline commands, evidence grounding rules, and Docker setup |
 | [docs/AGENT_TASKS.md](docs/AGENT_TASKS.md) | Task contracts, schemas, confidence calibration, and M6 quality gates |
-| [docs/ui_v2.md](docs/ui_v2.md) & [docs/ui_v2_data_gaps.md](docs/ui_v2_data_gaps.md) | Read-only UI v2 usage and honest data-gap notes |
+| [docs/ORIGINAL_MRMEM.md](docs/ORIGINAL_MRMEM.md) | Full multi-lens Atlas (`original.html`), immutable Sealed Folio (`folio.html`), and live `MR-Mem` runtime integration |
+| [docs/ui_v2.md](docs/ui_v2.md) & [docs/ui_v2_data_gaps.md](docs/ui_v2_data_gaps.md) | Lightweight SQLite UI v2 (`app.html`) usage and honest data-gap notes |
 | [docs/mrmem_reader.md](docs/mrmem_reader.md) | Read-only `MR-Mem` AML store reader guide |
 
 ---
