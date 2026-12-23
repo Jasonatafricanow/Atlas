@@ -9,12 +9,18 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-_EMPTY_META_ID = "meta:no_recorded_evidence"
-_FORGOTTEN_TOMBSTONE_ID = "meta:forgotten_tombstone"
+from ._mrmem_common import EMPTY_META_ID, FORGOTTEN_TOMBSTONE_ID
 
 
 class MrMemReader:
-    def __init__(self, first: Any, second: Any = None, third: Any = None, *, data_dir: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        first: Any,
+        second: Any = None,
+        third: Any = None,
+        *,
+        data_dir: str | Path | None = None,
+    ) -> None:
         """Initialize a read-only MR-Mem v0.2 HTTP reader.
 
         Preferred signature:
@@ -40,7 +46,9 @@ class MrMemReader:
         self.user_id: str = resolved_user_id.strip()
         self.service: Any = resolved_service
         self.search_service: Any = resolved_service
-        self.data_dir: Path | None = Path(resolved_data_dir).resolve() if resolved_data_dir else None
+        self.data_dir: Path | None = (
+            Path(resolved_data_dir).resolve() if resolved_data_dir else None
+        )
         self.root: Path | None = self.data_dir
 
     def _pointer(self, ref: dict[str, Any]) -> dict[str, Any]:
@@ -49,6 +57,21 @@ class MrMemReader:
             "session_id": ref.get("session_id"),
             "record_id": ref.get("record_id"),
             "fingerprint": ref.get("fingerprint"),
+        }
+
+    @staticmethod
+    def _evidence_payload(ev: dict[str, Any], ts: Any) -> dict[str, Any]:
+        return {
+            "ref": {
+                "source_namespace": "aml",
+                "session_id": ev["session_id"],
+                "record_id": ev["record_id"],
+                "fingerprint": ev["fingerprint"],
+            },
+            "quote": ev["content"],
+            "role": ev["role"],
+            "ts": ts,
+            "verification": ev.get("verification", "source_fingerprint_matched"),
         }
 
     def _project_item(self, memory: dict[str, Any]) -> dict[str, Any]:
@@ -116,21 +139,9 @@ class MrMemReader:
         )
         rows = resp.get("data") or []
         if rows:
-            ev = rows[0]
-            return {
-                "ref": {
-                    "source_namespace": "aml",
-                    "session_id": ev["session_id"],
-                    "record_id": ev["record_id"],
-                    "fingerprint": ev["fingerprint"],
-                },
-                "quote": ev["content"],
-                "role": ev["role"],
-                "ts": ev.get("occurred_at"),
-                "verification": ev.get("verification", "source_fingerprint_matched"),
-            }
+            return self._evidence_payload(rows[0], rows[0].get("occurred_at"))
 
-        # Distinguish missing/forgotten memory (404 KeyError) from stale fingerprint/index (409 ValueError).
+        # Missing/forgotten memory -> 404 KeyError; stale fingerprint/index -> 409 ValueError.
         mem_resp = self.service.export_memories(
             self.user_id,
             memory_ids=[mem_id],
@@ -141,7 +152,9 @@ class MrMemReader:
             raise KeyError("memory unavailable")
         raise ValueError("evidence index out of range or source fingerprint changed")
 
-    def _search_with_context(self, params: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    def _search_with_context(
+        self, params: dict[str, Any]
+    ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         query = params.get("q", "").strip()
         if not query:
             return {"items": [], "search_mode": "mrmem_runtime", "limit": 100}, {}
@@ -160,9 +173,9 @@ class MrMemReader:
         items: list[dict[str, Any]] = []
         for hit in found:
             identifier = hit["id"]
-            if identifier == _EMPTY_META_ID:
+            if identifier == EMPTY_META_ID:
                 continue
-            if identifier == _FORGOTTEN_TOMBSTONE_ID:
+            if identifier == FORGOTTEN_TOMBSTONE_ID:
                 linked: list[str] = []
             else:
                 ids: list[str] = []
@@ -202,5 +215,8 @@ class MrMemReader:
     def unavailable(self, params: dict[str, Any]) -> dict[str, Any]:
         return {
             "backend": "mrmem",
-            "message": "当前 MR-Mem 阅读合同未提供实体图谱与画像接口。记忆过程、原生搜索和来源证据可从左侧访问。",
+            "message": (
+                "当前 MR-Mem 阅读合同未提供实体图谱与画像接口。"
+                "记忆过程、原生搜索和来源证据可从左侧访问。"
+            ),
         }

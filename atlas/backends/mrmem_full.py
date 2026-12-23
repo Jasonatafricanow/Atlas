@@ -7,11 +7,14 @@ MR-Mem's internal SQLite files are never accessed.
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Collection
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from .mrmem_reader import MrMemReader
+
+_SENSITIVE_BATCH_LIMIT = 200
 
 
 def sqlite_readonly_uri(path: Path) -> str:
@@ -25,9 +28,33 @@ def _include_sensitive(params: dict[str, Any] | None) -> bool:
     return val is True or str(val) == "1"
 
 
+def _resolve_precision_ts(meta: dict[str, Any], fallback: Any) -> Any:
+    if meta.get("precision") == "day" and meta.get("source_date"):
+        return meta["source_date"]
+    return fallback
+
+
+def _iter_relations(
+    memories: list[dict[str, Any]],
+    visible_ids: Collection[str],
+) -> list[tuple[str, str, str]]:
+    relations: list[tuple[str, str, str]] = []
+    for mem in memories:
+        src = mem["memory_id"]
+        for field, kind in (
+            ("supports_memory_ids", "supports"),
+            ("contradicts_memory_ids", "contradicts"),
+        ):
+            for dst in mem.get(field) or []:
+                if dst in visible_ids:
+                    relations.append((src, dst, kind))
+    return relations
+
+
 class MrMemFull(MrMemReader):
     def _has_precision_db(self) -> bool:
         return self.data_dir is not None and (self.data_dir / "atlas_precision.sqlite").is_file()
+
     def precision(self, record_id: str) -> dict[str, Any]:
         if self.data_dir is None:
             return {}
@@ -47,6 +74,21 @@ class MrMemFull(MrMemReader):
             ).fetchone()
         return dict(row) if row else {}
 
+    def _fetch_sensitive_flags(self, memory_ids: list[str]) -> dict[str, bool]:
+        unique_ids = list(dict.fromkeys(memory_ids))
+        if not unique_ids:
+            return {}
+        extra = self.service.export_memories(
+            self.user_id,
+            memory_ids=unique_ids,
+            active_only=True,
+            limit=min(_SENSITIVE_BATCH_LIMIT, len(unique_ids)),
+        )
+        return {
+            mem["memory_id"]: bool(self._project_item(mem).get("sensitive", False))
+            for mem in (extra.get("data") or [])
+        }
+
     def _project_item(self, memory: dict[str, Any]) -> dict[str, Any]:
         result = super()._project_item(memory)
         dates: list[str] = []
@@ -54,26 +96,43 @@ class MrMemFull(MrMemReader):
         for ref in memory.get("source_refs") or []:
             meta = self.precision(ref["record_id"])
             sensitive = sensitive or bool(meta.get("sensitive"))
-            if meta.get("precision") == "day" and meta.get("source_date"):
-                dates.append(meta["source_date"])
-            elif result["ts"]:
-                dates.append(result["ts"])
+            ts = _resolve_precision_ts(meta, result["ts"])
+            if ts:
+                dates.append(ts)
         if dates:
             result["ts"] = min(dates)
         result["sensitive"] = sensitive
         return result
 
-    def _enrich_memory_fields(self, item: dict[str, Any], memory: dict[str, Any]) -> dict[str, Any]:
-        raw_attrs = memory.get("attributes") or {}
-        attrs = dict(raw_attrs) if not isinstance(raw_attrs, dict) else dict(raw_attrs)
+    def _project_enriched(self, memory: dict[str, Any]) -> dict[str, Any]:
+        item = self._project_item(memory)
         item.update(
             known_at=memory.get("known_at"),
             compiler_version=memory.get("compiler_version"),
-            attributes=attrs,
+            attributes=dict(memory.get("attributes") or {}),
             supports=list(memory.get("supports_memory_ids") or []),
             contradicts=list(memory.get("contradicts_memory_ids") or []),
         )
         return item
+
+    @staticmethod
+    def _history_row(memory: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": memory["memory_id"],
+            "lifecycle": memory["lifecycle"],
+            "known_at": memory.get("known_at"),
+        }
+
+    @staticmethod
+    def _attach_precision_meta(
+        payload: dict[str, Any], meta: dict[str, Any], is_sensitive: bool
+    ) -> dict[str, Any]:
+        payload.update(
+            source_kind=meta.get("source_kind"),
+            time_precision=meta.get("precision"),
+            sensitive=is_sensitive,
+        )
+        return payload
 
     def overview(self, params: dict[str, Any]) -> dict[str, Any]:
         include_sensitive = _include_sensitive(params)
@@ -87,17 +146,7 @@ class MrMemFull(MrMemReader):
             for mid in seg.get("member_ids", [])
             if mid not in sensitive_by_id
         ]
-        if missing_ids:
-            extra = self.service.export_memories(
-                self.user_id,
-                memory_ids=list(dict.fromkeys(missing_ids)),
-                active_only=True,
-                limit=min(200, len(set(missing_ids))),
-            )
-            for mem in extra.get("data") or []:
-                sensitive_by_id[mem["memory_id"]] = bool(
-                    self._project_item(mem).get("sensitive", False)
-                )
+        sensitive_by_id.update(self._fetch_sensitive_flags(missing_ids))
         for seg in result["segments"]:
             seg["sensitive"] = any(sensitive_by_id.get(mid, False) for mid in seg["member_ids"])
         if not include_sensitive:
@@ -121,9 +170,9 @@ class MrMemFull(MrMemReader):
         limit = min(100, max(1, int(params.get("limit", 50))))
         if not include_sensitive and self._has_precision_db():
             all_mems = self.service.export_all_memories(self.user_id, active_only=True)
-            visible = []
+            visible: list[dict[str, Any]] = []
             for mem in all_mems:
-                item = self._enrich_memory_fields(self._project_item(mem), mem)
+                item = self._project_enriched(mem)
                 if not item.get("sensitive"):
                     visible.append(item)
             return {
@@ -139,10 +188,7 @@ class MrMemFull(MrMemReader):
             offset=offset,
             limit=limit,
         )
-        items = [
-            self._enrich_memory_fields(self._project_item(mem), mem)
-            for mem in (resp.get("data") or [])
-        ]
+        items = [self._project_enriched(mem) for mem in (resp.get("data") or [])]
         if not include_sensitive:
             items = [item for item in items if not item.get("sensitive")]
         return {
@@ -166,30 +212,19 @@ class MrMemFull(MrMemReader):
         if not rows:
             raise KeyError("memory unavailable")
         mem = rows[0]
-        item = self._enrich_memory_fields(self._project_item(mem), mem)
+        item = self._project_enriched(mem)
         if item.get("sensitive") and not include_sensitive:
             raise KeyError("memory unavailable")
         segments = [self._project_segment(s) for s in (mem.get("segments") or [])]
         if not include_sensitive and segments and self._has_precision_db():
-            member_ids = list(
-                dict.fromkeys(
-                    mid
-                    for seg in segments
-                    for mid in seg.get("member_ids", [])
-                    if mid != mem_id
-                )
-            )
-            sensitive_members: set[str] = set()
-            if member_ids:
-                extra = self.service.export_memories(
-                    self.user_id,
-                    memory_ids=member_ids,
-                    active_only=True,
-                    limit=min(200, len(member_ids)),
-                )
-                for other in extra.get("data") or []:
-                    if self._project_item(other).get("sensitive"):
-                        sensitive_members.add(other["memory_id"])
+            member_ids = [
+                mid
+                for seg in segments
+                for mid in seg.get("member_ids", [])
+                if mid != mem_id
+            ]
+            sensitive_flags = self._fetch_sensitive_flags(member_ids)
+            sensitive_members = {mid for mid, is_sens in sensitive_flags.items() if is_sens}
             segments = [
                 seg
                 for seg in segments
@@ -204,11 +239,7 @@ class MrMemFull(MrMemReader):
         if not include_sensitive and self._has_precision_db():
             all_mems = self.service.export_all_memories(self.user_id, active_only=False)
             visible = [
-                {
-                    "id": m["memory_id"],
-                    "lifecycle": m["lifecycle"],
-                    "known_at": m.get("known_at"),
-                }
+                self._history_row(m)
                 for m in all_mems
                 if not self._project_item(m).get("sensitive")
             ]
@@ -224,14 +255,7 @@ class MrMemFull(MrMemReader):
             offset=offset,
             limit=100,
         )
-        rows = [
-            {
-                "id": m["memory_id"],
-                "lifecycle": m["lifecycle"],
-                "known_at": m.get("known_at"),
-            }
-            for m in (resp.get("data") or [])
-        ]
+        rows = [self._history_row(m) for m in (resp.get("data") or [])]
         return {
             "items": rows,
             "total": int(resp.get("total", len(rows))),
@@ -246,14 +270,8 @@ class MrMemFull(MrMemReader):
         is_sensitive = bool(meta.get("sensitive"))
         if is_sensitive and not include_sensitive:
             raise KeyError("evidence unavailable")
-        if meta.get("precision") == "day" and meta.get("source_date"):
-            result["ts"] = meta["source_date"]
-        result.update(
-            source_kind=meta.get("source_kind"),
-            time_precision=meta.get("precision"),
-            sensitive=is_sensitive,
-        )
-        return result
+        result["ts"] = _resolve_precision_ts(meta, result.get("ts"))
+        return self._attach_precision_meta(result, meta, is_sensitive)
 
     def raw_evidence(self, params: dict[str, Any]) -> dict[str, Any]:
         include_sensitive = _include_sensitive(params)
@@ -272,29 +290,12 @@ class MrMemFull(MrMemReader):
         rows = resp.get("data") or []
         if rows:
             ev = rows[0]
-            ref = {
-                "source_namespace": "aml",
-                "session_id": ev["session_id"],
-                "record_id": ev["record_id"],
-                "fingerprint": ev["fingerprint"],
-            }
-            ts = (
-                meta["source_date"]
-                if meta.get("precision") == "day" and meta.get("source_date")
-                else ev.get("occurred_at")
+            payload = self._evidence_payload(
+                ev, _resolve_precision_ts(meta, ev.get("occurred_at"))
             )
-            return {
-                "ref": ref,
-                "quote": ev["content"],
-                "role": ev["role"],
-                "ts": ts,
-                "verification": ev.get("verification", "source_fingerprint_matched"),
-                "source_kind": meta.get("source_kind"),
-                "time_precision": meta.get("precision"),
-                "sensitive": is_sensitive,
-            }
+            return self._attach_precision_meta(payload, meta, is_sensitive)
 
-        # Distinguish fingerprint mismatch (409 ValueError) from missing/forbidden/forgotten (404 KeyError).
+        # Fingerprint mismatch -> 409 ValueError; missing/forbidden/forgotten -> 404 KeyError.
         if expected_fp:
             probe = self.service.export_evidence(self.user_id, record_ids=[record_id])
             if probe.get("data"):
@@ -321,13 +322,8 @@ class MrMemFull(MrMemReader):
                 continue
             ev = rows[0]
             meta = self.precision(record_id)
-            ts = (
-                meta["source_date"]
-                if meta.get("precision") == "day" and meta.get("source_date")
-                else ev.get("occurred_at")
-            )
             item["raw_source"] = {"id": record_id, "fingerprint": ev["fingerprint"]}
-            item["ts"] = ts
+            item["ts"] = _resolve_precision_ts(meta, ev.get("occurred_at"))
             item["sensitive"] = item["sensitive"] or bool(meta.get("sensitive"))
         if not include_sensitive:
             result["items"] = [item for item in result["items"] if not item.get("sensitive")]
@@ -365,18 +361,13 @@ class MrMemFull(MrMemReader):
             if ev is None:
                 continue
             meta = self.precision(rid)
-            ts = (
-                meta["source_date"]
-                if meta.get("precision") == "day" and meta.get("source_date")
-                else ev.get("occurred_at")
-            )
             items.append(
                 {
                     "id": rid,
                     "session_id": ev["session_id"],
                     "session_display_name": meta.get("session_display_name"),
                     "role": ev["role"],
-                    "ts": ts,
+                    "ts": _resolve_precision_ts(meta, ev.get("occurred_at")),
                     "fingerprint": ev["fingerprint"],
                     "position": offset + idx + 1,
                     "time_precision": meta.get("precision"),
@@ -397,29 +388,15 @@ class MrMemFull(MrMemReader):
             if self._project_item(m).get("sensitive", False)
         }
 
-        semantic_relations: list[dict[str, Any]] = []
-        for mem in all_mems:
-            src = mem["memory_id"]
-            for dst in mem.get("supports_memory_ids") or []:
-                if dst in visible:
-                    semantic_relations.append(
-                        {
-                            "from_memory_id": src,
-                            "to_memory_id": dst,
-                            "relation": "supports",
-                            "sensitive": src in private or dst in private,
-                        }
-                    )
-            for dst in mem.get("contradicts_memory_ids") or []:
-                if dst in visible:
-                    semantic_relations.append(
-                        {
-                            "from_memory_id": src,
-                            "to_memory_id": dst,
-                            "relation": "contradicts",
-                            "sensitive": src in private or dst in private,
-                        }
-                    )
+        semantic_relations = [
+            {
+                "from_memory_id": src,
+                "to_memory_id": dst,
+                "relation": kind,
+                "sensitive": src in private or dst in private,
+            }
+            for src, dst, kind in _iter_relations(all_mems, visible)
+        ]
 
         memory_threads: list[dict[str, Any]] = []
         for seg in all_segs:
@@ -467,30 +444,15 @@ class MrMemFull(MrMemReader):
                 if mid in visible_by_id and mid not in thread_by_mem:
                     thread_by_mem[mid] = tid
 
-        edges: list[dict[str, Any]] = []
-        for mem in all_mems:
-            src = mem["memory_id"]
-            line_id = thread_by_mem.get(src, "relations")
-            for dst in mem.get("supports_memory_ids") or []:
-                if dst in visible_by_id:
-                    edges.append(
-                        {
-                            "line_id": line_id,
-                            "parent_node_id": src,
-                            "child_node_id": dst,
-                            "kind": "supports",
-                        }
-                    )
-            for dst in mem.get("contradicts_memory_ids") or []:
-                if dst in visible_by_id:
-                    edges.append(
-                        {
-                            "line_id": line_id,
-                            "parent_node_id": src,
-                            "child_node_id": dst,
-                            "kind": "contradicts",
-                        }
-                    )
+        edges = [
+            {
+                "line_id": thread_by_mem.get(src, "relations"),
+                "parent_node_id": src,
+                "child_node_id": dst,
+                "kind": kind,
+            }
+            for src, dst, kind in _iter_relations(all_mems, visible_by_id)
+        ]
 
         if not all_segs and not edges:
             return {

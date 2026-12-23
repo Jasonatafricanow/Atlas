@@ -1,72 +1,28 @@
-"""Unified HTTP client for MR-Mem v0.2 AML & Export APIs (/v1/export/*, /search, /add, /admin/flush).
+"""Unified HTTP client for MR-Mem v0.2 AML & Export APIs.
 
-Prefers delegating to the official ``mr_mem.client.MrMemClient`` SDK when installed,
-falling back to a zero-dependency stdlib urllib transport with identical wire semantics.
+Covers /v1/export/*, /search, /add, and /admin/flush. Prefers delegating to the
+official ``mr_mem.client.MrMemClient`` SDK when installed, falling back to a
+zero-dependency stdlib urllib transport with identical wire semantics.
 """
 from __future__ import annotations
 
-import ipaddress
-import json
-import os
-import re
-import urllib.error
-import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from typing import Any
 
-_MAX_EXPORT_LIMIT = 200
-_EMPTY_META_ID = "meta:no_recorded_evidence"
-_CONTAINER_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+from ._mrmem_common import (
+    EMPTY_META_ID,
+    MAX_EXPORT_LIMIT,
+    NoRedirect,
+    build_http_opener,
+    http_json_request,
+    is_local_or_private_host,
+    paginate_export,
+    resolve_bearer_token,
+    validate_base_url,
+)
 
-
-def is_local_or_private_host(hostname: str) -> bool:
-    """Allow loopback, RFC1918 private nets, .local, and single-label container names."""
-    host = hostname.strip().lower().rstrip(".")
-    if not host:
-        return False
-    if host in ("localhost", "host.docker.internal") or host.endswith(".local"):
-        return True
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return (
-            "." not in host
-            and ":" not in host
-            and any(ch.isalpha() for ch in host)
-            and bool(_CONTAINER_HOST_RE.match(host))
-        )
-    return bool(ip.is_loopback or ip.is_private or ip.is_link_local)
-
-
-def _validate_base_url(url: str) -> tuple[str, str]:
-    if not isinstance(url, str) or not url.strip():
-        raise ValueError("MR-Mem URL must be a nonempty HTTP(S) service root")
-    cleaned = url.strip().rstrip("/")
-    parsed = urllib.parse.urlsplit(cleaned)
-    if (
-        parsed.scheme not in ("http", "https")
-        or not parsed.netloc
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise ValueError(
-            "MR-Mem URL must be https://host or loopback/private/container http://host "
-            "without embedded credentials, query, or fragment"
-        )
-    if parsed.scheme == "http" and not is_local_or_private_host(parsed.hostname):
-        raise ValueError(
-            "MR-Mem plaintext http:// URLs are restricted to loopback, RFC1918 private, "
-            ".local, or single-label container hosts"
-        )
-    return cleaned, parsed.hostname
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise OSError(f"MR-Mem HTTP redirects are forbidden (status {code})")
+__all__ = ["MrMemSearch", "MrMemService", "NoRedirect", "is_local_or_private_host"]
 
 
 class MrMemService:
@@ -84,7 +40,7 @@ class MrMemService:
         timeout: float = 120.0,
         client: Any | None = None,
     ) -> None:
-        self.base_url, self._hostname = _validate_base_url(url)
+        self.base_url, self._hostname = validate_base_url(url)
         # Preserve legacy .url attribute expected by existing callers.
         self.url = self.base_url + "/search"
         self.token_env = token_env
@@ -104,10 +60,7 @@ class MrMemService:
             self._init_sdk_client()
 
     def _build_opener(self) -> urllib.request.OpenerDirector:
-        handlers: list[urllib.request.BaseHandler] = [NoRedirect()]
-        if is_local_or_private_host(self._hostname):
-            handlers.append(urllib.request.ProxyHandler({}))
-        return urllib.request.build_opener(*handlers)
+        return build_http_opener(self._hostname)
 
     def _init_sdk_client(self) -> None:
         try:
@@ -117,7 +70,7 @@ class MrMemService:
                 MrMemError,
                 MrMemValidationError,
             )
-        except Exception:
+        except ImportError:
             return
         sdk = MrMemClient(
             self.base_url,
@@ -134,31 +87,20 @@ class MrMemService:
         self._sdk_errors = (MrMemError,)
 
     def _resolve_token(self) -> str | None:
-        if isinstance(self.token, str) and self.token.strip():
-            return self.token.strip()
-        if self.token_env:
-            val = os.environ.get(self.token_env, "").strip()
-            if not val:
-                raise ValueError(f"MR-Mem service token unavailable in {self.token_env}")
-            return val
-        for env_name in ("ATLAS_MRMEM_TOKEN", "MR_MEM_TOKEN"):
-            val = os.environ.get(env_name, "").strip()
-            if val:
-                return val
-        return None
+        return resolve_bearer_token(
+            self.token,
+            self.token_env,
+            ("ATLAS_MRMEM_TOKEN", "MR_MEM_TOKEN"),
+            required_env_error=True,
+        )
 
     def _resolve_admin_token(self) -> str | None:
-        if isinstance(self.admin_token, str) and self.admin_token.strip():
-            return self.admin_token.strip()
-        if self.admin_token_env:
-            val = os.environ.get(self.admin_token_env, "").strip()
-            if val:
-                return val
-        for env_name in ("ATLAS_MRMEM_ADMIN_TOKEN", "MR_MEM_ADMIN_TOKEN"):
-            val = os.environ.get(env_name, "").strip()
-            if val:
-                return val
-        return self._resolve_token()
+        tok = resolve_bearer_token(
+            self.admin_token,
+            self.admin_token_env,
+            ("ATLAS_MRMEM_ADMIN_TOKEN", "MR_MEM_ADMIN_TOKEN"),
+        )
+        return tok if tok is not None else self._resolve_token()
 
     def _translate_sdk_error(self, exc: BaseException) -> None:
         if self._sdk_auth_err and isinstance(exc, self._sdk_auth_err):
@@ -173,6 +115,12 @@ class MrMemService:
         sdk.admin_token = self._resolve_admin_token()
         return sdk
 
+    def _call_sdk(self, call: Callable[[Any], Any]) -> Any:
+        try:
+            return call(self._prepare_sdk())
+        except self._sdk_errors as exc:
+            self._translate_sdk_error(exc)
+
     def _http_request(
         self,
         method: str,
@@ -182,44 +130,17 @@ class MrMemService:
         extra_headers: dict[str, str] | None = None,
         use_admin_token: bool = False,
     ) -> dict[str, Any]:
-        headers: dict[str, str] = {"Accept": "application/json"}
         tok = self._resolve_admin_token() if use_admin_token else self._resolve_token()
-        if tok:
-            headers["Authorization"] = f"Bearer {tok}"
-        if extra_headers:
-            headers.update(extra_headers)
-        data: bytes | None = None
-        if payload is not None:
-            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            headers["Content-Type"] = "application/json; charset=utf-8"
-        req = urllib.request.Request(
-            f"{self.base_url}{path}", data=data, headers=headers, method=method
+        return http_json_request(
+            self._opener,
+            self.base_url,
+            method,
+            path,
+            timeout=self.timeout,
+            token=tok,
+            payload=payload,
+            extra_headers=extra_headers,
         )
-        try:
-            with self._opener.open(req, timeout=self.timeout) as resp:
-                raw = resp.read().decode("utf-8")
-        except urllib.error.HTTPError as exc:
-            status = int(exc.code)
-            try:
-                err_body = exc.read().decode("utf-8", errors="replace")[:300]
-            except Exception:
-                err_body = str(exc.reason)
-            finally:
-                exc.close()
-            if status in (401, 403):
-                raise PermissionError(f"MR-Mem authentication failed ({status}): {err_body}") from None
-            if status in (400, 409, 422):
-                raise ValueError(f"MR-Mem rejected request ({status}): {err_body}") from None
-            raise OSError(f"MR-Mem service unavailable ({status}): {err_body}") from None
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise OSError(f"MR-Mem service request failed: {exc}") from None
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError:
-            raise OSError("MR-Mem returned invalid JSON") from None
-        if not isinstance(parsed, dict):
-            raise OSError("MR-Mem returned non-object JSON response")
-        return parsed
 
     # -- core runtime methods -------------------------------------------
 
@@ -227,10 +148,7 @@ class MrMemService:
         if self._injected_client is not None:
             return self._injected_client.health()
         if self._sdk_client is not None:
-            try:
-                return self._prepare_sdk().health()
-            except self._sdk_errors as exc:
-                self._translate_sdk_error(exc)
+            return self._call_sdk(lambda sdk: sdk.health())
         return self._http_request("GET", "/health")
 
     def add(
@@ -249,15 +167,14 @@ class MrMemService:
                 request_id=request_id,
             )
         if self._sdk_client is not None:
-            try:
-                return self._prepare_sdk().add(
+            return self._call_sdk(
+                lambda sdk: sdk.add(
                     user_id=user_id,
                     session_id=session_id,
                     messages=messages,
                     request_id=request_id,
                 )
-            except self._sdk_errors as exc:
-                self._translate_sdk_error(exc)
+            )
         body: dict[str, Any] = {
             "user_id": user_id,
             "session_id": session_id,
@@ -271,10 +188,7 @@ class MrMemService:
         if self._injected_client is not None:
             return self._injected_client.flush(user_id=user_id)
         if self._sdk_client is not None:
-            try:
-                return self._prepare_sdk().flush(user_id=user_id)
-            except self._sdk_errors as exc:
-                self._translate_sdk_error(exc)
+            return self._call_sdk(lambda sdk: sdk.flush(user_id=user_id))
         body = {"user_id": user_id} if user_id is not None else {}
         return self._http_request("POST", "/admin/flush", payload=body, use_admin_token=True)
 
@@ -332,8 +246,8 @@ class MrMemService:
                 if isinstance(res, list):
                     res = {"data": res}
         elif self._sdk_client is not None:
-            try:
-                res = self._prepare_sdk().search_clean(
+            res = self._call_sdk(
+                lambda sdk: sdk.search_clean(
                     query,
                     user_id=user_id,
                     top_k=limit,
@@ -342,8 +256,7 @@ class MrMemService:
                     search_mode="path_a",
                     read_profile="elastic",
                 )
-            except self._sdk_errors as exc:
-                self._translate_sdk_error(exc)
+            )
         else:
             body: dict[str, Any] = {
                 "user_id": user_id,
@@ -369,7 +282,7 @@ class MrMemService:
                 or not isinstance(item.get("content"), str)
             ):
                 raise OSError("MR-Mem search response invalid")
-            if item["id"] == _EMPTY_META_ID:
+            if item["id"] == EMPTY_META_ID:
                 continue
             items.append(item)
         return items[:limit]
@@ -405,8 +318,8 @@ class MrMemService:
                 policy_profile=profile,
             )
         if self._sdk_client is not None:
-            try:
-                return self._prepare_sdk().export_memories(
+            return self._call_sdk(
+                lambda sdk: sdk.export_memories(
                     user_id=user_id,
                     as_of=as_of,
                     occurred_from=occurred_from,
@@ -418,8 +331,7 @@ class MrMemService:
                     limit=limit,
                     policy_profile=profile,
                 )
-            except self._sdk_errors as exc:
-                self._translate_sdk_error(exc)
+            )
         body: dict[str, Any] = {
             "user_id": user_id,
             "active_only": bool(active_only),
@@ -461,16 +373,15 @@ class MrMemService:
                 policy_profile=profile,
             )
         if self._sdk_client is not None:
-            try:
-                return self._prepare_sdk().export_segments(
+            return self._call_sdk(
+                lambda sdk: sdk.export_segments(
                     user_id=user_id,
                     as_of=as_of,
                     offset=offset,
                     limit=limit,
                     policy_profile=profile,
                 )
-            except self._sdk_errors as exc:
-                self._translate_sdk_error(exc)
+            )
         body: dict[str, Any] = {
             "user_id": user_id,
             "offset": int(offset),
@@ -510,8 +421,8 @@ class MrMemService:
                 policy_profile=profile,
             )
         if self._sdk_client is not None:
-            try:
-                return self._prepare_sdk().export_evidence(
+            return self._call_sdk(
+                lambda sdk: sdk.export_evidence(
                     user_id=user_id,
                     as_of=as_of,
                     record_ids=record_ids,
@@ -521,8 +432,7 @@ class MrMemService:
                     expected_fingerprint=expected_fingerprint,
                     policy_profile=profile,
                 )
-            except self._sdk_errors as exc:
-                self._translate_sdk_error(exc)
+            )
         body: dict[str, Any] = {"user_id": user_id}
         if as_of is not None:
             body["as_of"] = as_of
@@ -554,31 +464,19 @@ class MrMemService:
         max_items: int = 5000,
         policy_profile: str | None = None,
     ) -> list[dict[str, Any]]:
-        collected: list[dict[str, Any]] = []
-        offset = 0
-        while len(collected) < max_items:
-            page_limit = min(_MAX_EXPORT_LIMIT, max_items - len(collected))
-            resp = self.export_memories(
+        return paginate_export(
+            lambda offset, limit: self.export_memories(
                 user_id,
                 as_of=as_of,
                 active_only=active_only,
                 include_segments=include_segments,
                 offset=offset,
-                limit=page_limit,
+                limit=limit,
                 policy_profile=policy_profile,
-            )
-            batch = resp.get("data") or []
-            if not batch:
-                break
-            collected.extend(batch)
-            offset += len(batch)
-            total = resp.get("total")
-            if isinstance(total, int):
-                if offset >= total:
-                    break
-            elif len(batch) < page_limit:
-                break
-        return collected[:max_items]
+            ),
+            max_items=max_items,
+            page_size=MAX_EXPORT_LIMIT,
+        )
 
     def export_all_segments(
         self,
@@ -588,29 +486,17 @@ class MrMemService:
         max_items: int = 2000,
         policy_profile: str | None = None,
     ) -> list[dict[str, Any]]:
-        collected: list[dict[str, Any]] = []
-        offset = 0
-        while len(collected) < max_items:
-            page_limit = min(_MAX_EXPORT_LIMIT, max_items - len(collected))
-            resp = self.export_segments(
+        return paginate_export(
+            lambda offset, limit: self.export_segments(
                 user_id,
                 as_of=as_of,
                 offset=offset,
-                limit=page_limit,
+                limit=limit,
                 policy_profile=policy_profile,
-            )
-            batch = resp.get("data") or []
-            if not batch:
-                break
-            collected.extend(batch)
-            offset += len(batch)
-            total = resp.get("total")
-            if isinstance(total, int):
-                if offset >= total:
-                    break
-            elif len(batch) < page_limit:
-                break
-        return collected[:max_items]
+            ),
+            max_items=max_items,
+            page_size=MAX_EXPORT_LIMIT,
+        )
 
 
 # Backward-compatible class alias.
