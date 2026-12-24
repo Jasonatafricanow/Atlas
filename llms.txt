@@ -1,0 +1,61 @@
+# Atlas
+
+> Data-free personal text corpus workbench and evidence-gated SQLite cognitive graph — extracts entities, resolutions, and judgment lines from offline archives with verified Unicode span + SHA-256 quote hashes, multi-lens paper UI (`app.html`, `original.html`, immutable `Sealed Folio`), and a read-only `MR-Mem` adapter.
+
+Atlas sits at **L4 (Surfaces, Gateways & Cognitive Apps)** in the `Jasonatafricanow` 5-layer personal AI stack (paired with `facetide-mcp` under `--profile insights` in `Agent-WorkBench` `deploy/compose.stack.yaml`). Its core (`atlas-memory-workbench` `v0.2.0`) runs completely standalone on Python 3.12+ stdlib with zero mandatory runtime dependencies, or connects read-only to a running [`MR-Mem`](https://github.com/Jasonatafricanow/MR-Mem) service (`--backend mrmem`).
+
+**Non-Goals**: Strictly **data-free** (ships zero personal text archives, chat-app exporters, default data paths, `.env`, or `.sqlite` files); never silently repairs bad LLM citations; never couples production `atlas/` or `tests/` to `experiments/`; never acts as a write authority over `MR-Mem` (UI runtime writes require explicit `--runtime-writes`, loopback HTTP, same-origin checks, and session token).
+
+## Core Invariants & Surfaces
+
+- **Single data contract & offline lease-locked task queue**: `atlas/schema.py` defines `Document(id, source, ts, text, author, channel, tags, meta)`; `atlas/tasks/` runs idempotent lease-locked LLM jobs (`make`, `claim`, `submit`, `validate`, `merge`) for `extract_entities`, `resolve_entities`, `gen_propositions`, and `cluster_lens`.
+- **Evidence-or-reject grounding & speaker attribution**: Every merged record holds verified `{doc_id, span, quote_hash}` (first 12 hex chars of UTF-8 SHA-256). `person`/`place`/`instrument` names must appear in their cited lines (if >= 3 entities and > 50% miss, the whole batch is rejected); speakers come strictly from `[time] speaker:` prefixes (quoted `↳` lines never misattributed; multi-speaker spans stay blank).
+- **Entity resolution, supersession & user precedence**: Confidence is capped by source breadth (`raw_confidence` retained); superseded edges/entities stay auditable (`status: superseded`, `valid_to`); transactional merges write nodes, edges, aliases, evidence, and `ops_log` atomically; `corrections.jsonl` beats agent output and permanently blocks revival of rejected propositions.
+- **Multi-lens paper UI & SHA-256 `Sealed Folio`**: `web/app.html` (`atlas/server.py`) is the canonical read-only SQLite UI v2; bounded secondary views include `web/original.html` (editorial review, Theme River SVG, dark force-directed graph, consistency, evidence vault), `web/folio.html` (immutable SHA-256 `Sealed Folio` with sidecar margin notes), and `web/mrmem.html` (read-only `MR-Mem` projection).
+- **Automated leak prevention & clean-wheel packaging**: `tools/leak_scan.py` runs via `.githooks/pre-commit` and `.github/workflows/leak-scan.yml` (supporting external `$ATLAS_LEAK_DENYLIST`); `pyproject.toml` bundles schemas, templates, and `web -> atlas/_web` so wheel installs pass outside the repo tree.
+
+## Reading Guide (Start Here by Question)
+
+**Authority Order**: `atlas/` & `web/` source code -> `tests/` & `pyproject.toml` -> `ARCHITECTURE.md` & `AGENTS.md` -> `docs/AGENT_TASKS.md`, `docs/PIPELINE_AND_MILESTONES.md`, `docs/ORIGINAL_MRMEM.md` -> milestone briefs (`docs/M*_BRIEF.md`).
+
+- Want the module dependency map, task queue contracts, and past pitfalls? -> Read [ARCHITECTURE.md](https://github.com/Jasonatafricanow/Atlas/blob/main/ARCHITECTURE.md).
+- Want contributor invariants, UI shell rules, and Ruff/SLF001 anti-entropy ratchets? -> Read [AGENTS.md](https://github.com/Jasonatafricanow/Atlas/blob/main/AGENTS.md).
+- Want full offline pipeline commands, evidence grounding rules, private-repo pattern, and Docker setup? -> Read [docs/PIPELINE_AND_MILESTONES.md](https://github.com/Jasonatafricanow/Atlas/blob/main/docs/PIPELINE_AND_MILESTONES.md) and [docs/AGENT_TASKS.md](https://github.com/Jasonatafricanow/Atlas/blob/main/docs/AGENT_TASKS.md).
+- Want the multi-lens `original.html`, immutable `Sealed Folio`, or read-only `MR-Mem` backend? -> Read [docs/ORIGINAL_MRMEM.md](https://github.com/Jasonatafricanow/Atlas/blob/main/docs/ORIGINAL_MRMEM.md) and [docs/mrmem_reader.md](https://github.com/Jasonatafricanow/Atlas/blob/main/docs/mrmem_reader.md).
+- Want to understand leak-scan rules before committing? -> Read [tools/leak_scan.py](https://github.com/Jasonatafricanow/Atlas/blob/main/tools/leak_scan.py) and [.github/workflows/leak-scan.yml](https://github.com/Jasonatafricanow/Atlas/blob/main/.github/workflows/leak-scan.yml).
+
+**Do-Not-Confuse / Traps**:
+- This repo is **strictly data-free**: never reference real personal paths, private archives, or weaken `tools/leak_scan.py`; run `python tools/leak_scan.py` on every change.
+- `docs/M3.md` and `docs/M6_*`–`docs/M10_*` / `docs/CODEX_BRIEF.md` are historical milestone briefs, not current API contracts.
+- `web/app.html` is the canonical UI v2 shell; `original.html`, `folio.html`, and `mrmem.html` are bounded secondary views activated via explicit flags (`--archive-file`, `--folio-file`, `--backend mrmem`).
+
+## Quickstart & Verification
+
+```bash
+# Offline fictional demo & local read-only UI v2
+python -m atlas all --config examples/atlas.config.example.toml
+python -m atlas serve --data-dir <explicit-data-directory>
+
+# Full CI verification gates (leak scan, Ruff baseline, Python & Node tests, M2 acceptance)
+python tools/leak_scan.py
+python scripts/check_ruff_baseline.py
+python -m unittest discover -s tests -v
+python examples/tasks_demo/m2_acceptance.py
+node --test tests/folio.test.mjs tests/motion.test.mjs tests/mrmem.test.mjs tests/mrmem_shell.test.mjs tests/ui_v2.test.mjs
+```
+
+## Documentation
+
+- [README](https://github.com/Jasonatafricanow/Atlas/blob/main/README.md): Product overview, evidence guarantees, quickstart, and companion stack.
+- [One-Page Architecture Map](https://github.com/Jasonatafricanow/Atlas/blob/main/ARCHITECTURE.md): Module graph, task/evidence contracts, and known pitfalls.
+- [Agent & Contributor Rules (AGENTS.md)](https://github.com/Jasonatafricanow/Atlas/blob/main/AGENTS.md): Single UI shell, wheel bundling, leak-scan lock, and static ratchets.
+- [Pipeline, Milestones & Docker Guide](https://github.com/Jasonatafricanow/Atlas/blob/main/docs/PIPELINE_AND_MILESTONES.md): Private-repo pattern, M1/M2/M6 workflows, grounding rules, and container flags.
+- [Agent Task Contracts](https://github.com/Jasonatafricanow/Atlas/blob/main/docs/AGENT_TASKS.md): Task schemas, confidence calibration, and quality gates.
+- [Original Multi-Lens UI & Sealed Folio](https://github.com/Jasonatafricanow/Atlas/blob/main/docs/ORIGINAL_MRMEM.md): Full multi-lens Atlas, immutable Sealed Folio, and live `MR-Mem` integration.
+- [Read-Only MR-Mem Reader](https://github.com/Jasonatafricanow/Atlas/blob/main/docs/mrmem_reader.md): Read-only AML store projection guide.
+
+## Optional
+
+- [UI v2 Guide](https://github.com/Jasonatafricanow/Atlas/blob/main/docs/ui_v2.md) & [UI v2 Data Gaps](https://github.com/Jasonatafricanow/Atlas/blob/main/docs/ui_v2_data_gaps.md): Lightweight SQLite UI notes and honest gaps.
+- [Leak Scanner Script](https://github.com/Jasonatafricanow/Atlas/blob/main/tools/leak_scan.py) & [CI Workflow](https://github.com/Jasonatafricanow/Atlas/blob/main/.github/workflows/leak-scan.yml): Automated privacy and clean-wheel cold-start checks.
+- [Portfolio Master Guide (Jasonatafricanow)](https://github.com/Jasonatafricanow/Jasonatafricanow/blob/main/llms.txt): Cross-repository L0–L4 stack map and authority invariants.

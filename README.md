@@ -5,6 +5,8 @@
 ![Python](https://img.shields.io/badge/python-3-3776AB?logo=python&logoColor=white)
 ![Data](https://img.shields.io/badge/personal%20data-none%20in%20repo-2e7d4f)
 
+LLM reading guide: [llms.txt](llms.txt)
+
 **Turn a personal text archive into an evidence-gated map of how your judgments evolved over time — where every claim links directly to the exact source line, and hallucinated citations are rejected automatically.**
 
 <p align="center">
