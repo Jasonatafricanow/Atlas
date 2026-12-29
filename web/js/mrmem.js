@@ -2,14 +2,41 @@
 const byId = id => document.getElementById(id);
 let version = 0;
 let evidenceVersion = 0;
+let sessionBearer = '';
+function getBearer() {
+  try { return globalThis.sessionStorage?.getItem('atlas-bearer-token') || sessionBearer; }
+  catch { return sessionBearer; }
+}
+function setBearer(value) {
+  sessionBearer = value || '';
+  try {
+    if (sessionBearer) globalThis.sessionStorage?.setItem('atlas-bearer-token', sessionBearer);
+    else globalThis.sessionStorage?.removeItem('atlas-bearer-token');
+  } catch { /* sessionStorage unavailable */ }
+}
 function clearEvidence() {
   evidenceVersion++;
   byId('drawer').close();
   byId('quote').textContent = '';
 }
 async function api(route, params) {
-  const response = await fetch(`/api/${route}?${new URLSearchParams(params)}`, {cache:'no-store'});
-  if (!response.ok) throw new Error(`读取失败 (${response.status})`);
+  const url = `/api/${route}?${new URLSearchParams(params)}`;
+  const send = token => fetch(url, {
+    cache: 'no-store',
+    ...(token ? {headers: {Authorization: `Bearer ${token}`}} : {}),
+  });
+  let token = getBearer();
+  let response = await send(token);
+  if (response.status === 401 && typeof globalThis.prompt === 'function') {
+    if (token) setBearer('');
+    const entered = (globalThis.prompt('请输入 Atlas 访问令牌 (Bearer Token)：') || '').trim();
+    if (entered) {
+      setBearer(entered);
+      response = await send(entered);
+      if (response.status === 401) setBearer('');
+    }
+  }
+  if (!response.ok) throw new Error(response.status === 401 ? '需要有效的访问令牌 (Bearer Token)' : `读取失败 (${response.status})`);
   return response.json();
 }
 function text(parent, tag, value) {

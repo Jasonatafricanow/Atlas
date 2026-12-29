@@ -122,7 +122,7 @@ async function route() {
     ]);
     if (version !== pageVersion) return;
     backendMode = toc.backend || "atlas";
-    mrmem.configureShell(backendMode);
+    mrmem.configureShell(backendMode, toc);
     if (backendMode === "mrmem" && ["line","lines"].includes(page)) {
       document.getElementById("crumb").textContent = "记忆过程";
       document.title = "记忆过程 · ATLAS";

@@ -1,6 +1,10 @@
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
+import os
+import secrets
 import sqlite3
 import sys
 import threading
@@ -8,28 +12,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-
-class DemoCompiler:
-    """Deterministic fictional protocol fixture; not a semantic compiler."""
-
-    def complete(self, prompt):
-        material = json.loads(prompt.split("INPUT:\n", 1)[1])
-        return json.dumps(
-            dict(
-                matters=[],
-                blocks=[
-                    dict(content=m["text"], sources=[m["id"]], **{"in": []})
-                    for m in material["NEW"]
-                ],
-                carry_from=None,
-            )
-        )
-
-
-from mr_mem_aml.compiler import SemanticCompiler
 from mr_mem_aml.config import RuntimeConfig
-from mr_mem_aml.runtime import MemoryRuntime
-from mr_mem_aml.server import RuntimeHost, build_server
+from mr_mem_aml.server import build_server
+from mr_mem_aml.truespan.runtime_modes import local_ngram_encode
+from mr_mem_aml.truespan.tenant_pool import TenantTrueSpanPool
+
+from atlas.backends.mrmem_search import span_fingerprint
 from atlas.server import create_server
 
 parser = argparse.ArgumentParser()
@@ -133,44 +121,75 @@ folio = dict(
     ],
 )
 (base / "folio.json").write_text(json.dumps(folio, ensure_ascii=False), encoding="utf-8")
+
+token_env = "ATLAS_DEMO_MRMEM_TOKEN"
+os.environ[token_env] = secrets.token_urlsafe(24)
 cfg = RuntimeConfig(
     data_dir=base / "native",
     compiler={"type": "command", "argv": ["unused"]},
     host="127.0.0.1",
     port=0,
-    path_a_engine="tree",
-    placement="points",
-    raw_base=True,
-    line_read={"raw_fill": 0, "hit_anchors": True},
+    auth_token_env=token_env,
+    admin_token_env=token_env,
+    tenant_isolation="per_user",
 )
-host = RuntimeHost(lambda: MemoryRuntime(cfg, compiler=SemanticCompiler(DemoCompiler(), schema="tree")))
-backend = build_server(cfg, host)
+pool = TenantTrueSpanPool(
+    data_dir=cfg.data_dir,
+    tenant_isolation="per_user",
+    encode_fn=local_ngram_encode,
+    encoder_id="local-char-word-ngram-v1",
+    vector_dim=512,
+    add_fallback_mode="deterministic",
+    sleep_llm_fn=None,
+    decision_filter=None,
+)
+backend = build_server(cfg, truespan_service=pool)
 threading.Thread(target=backend.serve_forever, daemon=True).start()
-host.add(
+pool.add(
     dict(
         request_id="fiction-request",
         user_id="fiction-user",
         session_id="fiction-session",
-        messages=[dict(role="user", content="Fictional garden has blue flowers.", timestamp=1704067200000)],
+        messages=[
+            dict(
+                role="user",
+                content="Fictional garden has blue flowers.",
+                timestamp="2024-01-01T00:00:00Z",
+            )
+        ],
     )
 )
-host.flush("fiction-user")
-host.add(
+priv_text = "Fictional private observation."
+priv_res = pool.add(
     dict(
         request_id="fiction-private",
         user_id="fiction-user",
         session_id="fiction-private-session",
-        messages=[dict(role="user", content="Fictional private observation.", timestamp=1704153600000)],
+        messages=[
+            dict(
+                role="user",
+                content=priv_text,
+                timestamp="2024-01-02T00:00:00Z",
+            )
+        ],
     )
 )
-host.flush("fiction-user")
 
 # Store optional display precision metadata in Atlas's own local directory, never MR-Mem's SQLite.
 atlas_state = base / "state"
 atlas_state.mkdir(parents=True, exist_ok=True)
+priv_fp = span_fingerprint("fiction-private-session", "user", priv_text)
+priv_sids = list(priv_res.get("span_ids") or ["M2.1"])
 with sqlite3.connect(atlas_state / "atlas_precision.sqlite") as display_db:
-    display_db.execute("CREATE TABLE IF NOT EXISTS atlas_source_precision(record_id TEXT PRIMARY KEY, sensitive INTEGER)")
-    display_db.execute("INSERT OR REPLACE INTO atlas_source_precision VALUES('fiction-private:0', 1)")
+    display_db.execute(
+        "CREATE TABLE IF NOT EXISTS atlas_source_precision("
+        "record_id TEXT PRIMARY KEY, sensitive INTEGER, fingerprint TEXT)"
+    )
+    for sid in priv_sids:
+        display_db.execute(
+            "INSERT OR REPLACE INTO atlas_source_precision VALUES(?, 1, ?)",
+            (sid, priv_fp),
+        )
 display_db.close()
 
 
@@ -183,7 +202,11 @@ class FakeReading:
             dict(
                 claims=[
                     dict(
-                        text="fiction-private-claim" if '"question": "private"' in prompt else "虚构花圃的原文证据。",
+                        text=(
+                            "fiction-private-claim"
+                            if '"question": "private"' in prompt
+                            else "虚构花圃的原文证据。"
+                        ),
                         citations=["E1"],
                         kind="supported",
                     )
@@ -199,6 +222,7 @@ ui = create_server(
     port=0,
     mrmem_user="fiction-user",
     mrmem_url=f"http://127.0.0.1:{backend.server_port}",
+    mrmem_token_env=token_env,
     archive_file=base / "archive.json",
     folio_file=base / "folio.json",
     state_dir=atlas_state,
@@ -206,7 +230,12 @@ ui = create_server(
     codex_reader=FakeReading(),
 )
 (base / "ready.json").write_text(
-    json.dumps(dict(ui=f"http://127.0.0.1:{ui.server_port}", native=f"http://127.0.0.1:{backend.server_port}")),
+    json.dumps(
+        dict(
+            ui=f"http://127.0.0.1:{ui.server_port}",
+            native=f"http://127.0.0.1:{backend.server_port}",
+        )
+    ),
     encoding="utf-8",
 )
 print("SYNTHETIC FULL APP READY", flush=True)
@@ -216,4 +245,4 @@ finally:
     ui.server_close()
     backend.shutdown()
     backend.server_close()
-    host.close()
+    pool.close()

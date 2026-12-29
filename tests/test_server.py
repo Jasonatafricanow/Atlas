@@ -191,28 +191,143 @@ class ServerTests(unittest.TestCase):
 
     def test_auth_token_required_on_all_get_and_post_endpoints(self):
         import secrets
+
         op_bearer = secrets.token_urlsafe(16)
-        srv = create_server(self.root, host="127.0.0.1", port=0, allow_non_loopback=True, auth_token=op_bearer)
+        srv = create_server(
+            self.root, host="127.0.0.1", port=0, allow_non_loopback=True, auth_token=op_bearer
+        )
         th = threading.Thread(target=srv.serve_forever, daemon=True)
         th.start()
         try:
             def req(path, method="GET", headers=None):
-                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", srv.server_port)) as client:
+                with contextlib.closing(
+                    http.client.HTTPConnection("127.0.0.1", srv.server_port)
+                ) as client:
                     client.request(method, path, headers=headers or {})
                     resp = client.getresponse()
                     return resp.status, dict(resp.getheaders()), resp.read()
 
-            for path in ("/", "/app.html", "/api/home", "/api/lines"):
+            # Whitelisted static shell assets load unauthenticated so browser JS can prompt
+            for shell in ("/", "/app.html", "/js/db.js", "/theme.css"):
+                status, hdrs, _ = req(shell)
+                self.assertEqual(status, 200, shell)
+                self.assertNotIn("'unsafe-inline'", hdrs.get("Content-Security-Policy", ""))
+                self.assertEqual(req(shell, headers={"Authorization": "Bearer wrong"})[0], 401)
+                self.assertEqual(req(shell, headers={"Authorization": "Bearer café"})[0], 401)
+                auth_hdr = {"Authorization": f"Bearer {op_bearer}"}
+                self.assertEqual(req(shell, headers=auth_hdr)[0], 200)
+
+            # Non-whitelisted paths and all /api/* routes fail-closed 401 without Bearer token
+            for path in ("/unknown-probe.txt", "/api/home", "/api/lines", "/api/toc"):
                 status, hdrs, _ = req(path)
                 self.assertEqual(status, 401, path)
                 self.assertIn("Bearer", hdrs.get("WWW-Authenticate", ""))
-                self.assertEqual(req(path, headers={"Authorization": "Bearer wrong"})[0], 401, path)
-                self.assertEqual(req(path, headers={"Authorization": "Bearer café"})[0], 401, path)
-                self.assertEqual(req(path, headers={"Authorization": f"Bearer {op_bearer}"})[0], 200, path)
+                self.assertEqual(req(path, headers={"Authorization": "Bearer wrong"})[0], 401)
+                self.assertEqual(req(path, headers={"Authorization": "Bearer café"})[0], 401)
+
+            for api_path in ("/api/home", "/api/lines", "/api/toc"):
+                auth_hdr = {"Authorization": f"Bearer {op_bearer}"}
+                self.assertEqual(req(api_path, headers=auth_hdr)[0], 200, api_path)
 
             self.assertEqual(req("/api/home", method="POST")[0], 401)
-            self.assertEqual(req("/api/home", method="POST", headers={"Authorization": "Bearer café"})[0], 401)
-            self.assertEqual(req("/api/home", method="POST", headers={"Authorization": f"Bearer {op_bearer}"})[0], 405)
+            self.assertEqual(
+                req("/api/home", method="POST", headers={"Authorization": "Bearer café"})[0], 401
+            )
+            self.assertEqual(
+                req(
+                    "/api/home",
+                    method="POST",
+                    headers={"Authorization": f"Bearer {op_bearer}"},
+                )[0],
+                405,
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join()
+
+    def test_readonly_mrmem_server_mounts_mrmem_full_and_enforces_precision_privacy(self):
+        import sqlite3
+
+        import test_mrmem_reader as fixtures
+
+        mock_srv = fixtures.MockMrMemV02Server()
+        self.addCleanup(mock_srv.close)
+        mock_srv.add_message(
+            record_id="r-secret",
+            user_id="ro-user",
+            session_id="s1",
+            content="PRIVATE_MEDICAL_SECRET_RO",
+            time_given=True,
+            occurred_at="2026-05-11T01:30:00+08:00",
+        )
+        mock_srv.add_memory(
+            memory_id="m-secret",
+            user_id="ro-user",
+            content="PRIVATE_MEDICAL_SECRET_RO",
+            source_record_ids=["r-secret"],
+        )
+        mock_srv.add_message(
+            record_id="r-pub",
+            user_id="ro-user",
+            session_id="s1",
+            content="PUBLIC_NOTE_RO",
+            time_given=True,
+            occurred_at="2026-05-11T02:00:00+08:00",
+        )
+        mock_srv.add_memory(
+            memory_id="m-pub",
+            user_id="ro-user",
+            content="PUBLIC_NOTE_RO",
+            source_record_ids=["r-pub"],
+        )
+        with contextlib.closing(sqlite3.connect(self.root / "atlas_precision.sqlite")) as db:
+            db.execute(
+                "CREATE TABLE atlas_source_precision("
+                "record_id TEXT PRIMARY KEY, source_date TEXT, precision TEXT, "
+                "session_display_name TEXT, source_kind TEXT, sensitive INTEGER DEFAULT 0, "
+                "fingerprint TEXT DEFAULT '')"
+            )
+            db.execute(
+                "INSERT INTO atlas_source_precision VALUES(?,?,?,?,?,?,?)",
+                (
+                    "r-secret",
+                    "2026-05-11",
+                    "minute",
+                    "priv",
+                    "legacy_quote_extract",
+                    1,
+                    fixtures.sha256_text("PRIVATE_MEDICAL_SECRET_RO"),
+                ),
+            )
+            db.commit()
+
+        srv = create_server(
+            self.root, host="127.0.0.1", port=0, mrmem_user="ro-user", mrmem_url=mock_srv.url
+        )
+        self.assertEqual(srv.mrmem_user, "ro-user")
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            def get_json(path):
+                with contextlib.closing(
+                    http.client.HTTPConnection("127.0.0.1", srv.server_port)
+                ) as client:
+                    client.request("GET", path)
+                    resp = client.getresponse()
+                    raw = resp.read()
+                    return resp.status, json.loads(raw), raw
+
+            code, toc, raw_toc = get_json("/api/toc")
+            self.assertEqual(code, 200)
+            self.assertTrue(toc["sensitive_filtering"])
+            self.assertNotIn(b"PRIVATE_MEDICAL_SECRET_RO", raw_toc)
+            self.assertEqual([x["id"] for x in toc["items"]], ["m-pub"])
+
+            self.assertEqual(get_json("/api/detail?id=m-secret")[0], 404)
+            code_opt, det_opt, _ = get_json("/api/detail?id=m-secret&sensitive=1")
+            self.assertEqual(code_opt, 200)
+            self.assertTrue(det_opt["sensitive"])
         finally:
             srv.shutdown()
             srv.server_close()

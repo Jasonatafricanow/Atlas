@@ -116,11 +116,19 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin and origin not in self._allowed_origins():
             return self.error(403)
-        if not self._check_auth():
-            return
         url = urlsplit(self.path)
+        is_api = url.path.startswith("/api/")
+        path = (
+            ("original.html" if self.server.full_app else "app.html")
+            if url.path == "/"
+            else url.path.lstrip("/")
+        )
+        is_shell = (not is_api) and (path in self.server.assets)
+        if not is_shell or self.headers.get("Authorization"):
+            if not self._check_auth():
+                return
         try:
-            if url.path.startswith("/api/"):
+            if is_api:
                 params = {k: v[-1] for k, v in parse_qs(url.query).items()}
                 if self.server.full_app:
                     allow_csrf = (not getattr(self.server, "allow_non_loopback", False)) or bool(
@@ -129,8 +137,8 @@ class Handler(BaseHTTPRequestHandler):
                     result = self.server.full_app.get(url.path[5:], params, allow_csrf_token=allow_csrf)
                     return self.reply(200, json.dumps(result, ensure_ascii=False).encode())
                 if self.server.mrmem_user:
-                    from .backends.mrmem_reader import MrMemReader
-                    reader = MrMemReader(
+                    from .backends.mrmem_full import MrMemFull
+                    reader = MrMemFull(
                         self.server.mrmem_user,
                         self.server.mrmem_search,
                         data_dir=self.server.data_dir,
@@ -261,8 +269,8 @@ def create_server(
             search_service.health()
         else:
             search_service.export_memories(mrmem_user, active_only=True, limit=1)
-        from .backends.mrmem_reader import MrMemReader
-        MrMemReader(mrmem_user, search_service, data_dir=data_dir)
+        from .backends.mrmem_full import MrMemFull
+        MrMemFull(mrmem_user, search_service, data_dir=data_dir)
     elif not data_dir or not (Path(data_dir) / "graph.sqlite").is_file():
         raise ValueError("serve requires an existing graph.sqlite in an explicit data directory")
 

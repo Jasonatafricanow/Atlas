@@ -162,6 +162,69 @@ class NativeProjectionTests(unittest.TestCase):
         self.assertTrue(self.reader.graph({"sensitive": "1"})["available"])
         self.assertEqual(len(self.reader.products({"sensitive": "1"})["semantic_relations"]), 1)
 
+    def test_batch_precision_preload_fingerprint_fallback_and_relation_kinds(self):
+        import sqlite3 as real_sqlite3
+        from unittest.mock import patch
+
+        self.mock_server.add_message(
+            record_id="M9.1",
+            user_id="fiction-user",
+            session_id="s",
+            content="指纹回退敏感原文",
+            time_given=True,
+            occurred_at="2026-05-11T01:30:00+08:00",
+        )
+        self.mock_server.add_memory(
+            memory_id="m-fp",
+            user_id="fiction-user",
+            content="指纹回退敏感记忆",
+            source_record_ids=["M9.1"],
+        )
+        self.mock_server.memories["m-fp"]["supersedes_memory_ids"] = ["m"]
+        self.mock_server.memories["m-fp"]["contradicts_memory_ids"] = ["m"]
+        self.mock_server.memories["m"]["contradicts_memory_ids"] = ["m-fp"]
+
+        with closing(real_sqlite3.connect(self.root / "atlas_precision.sqlite")) as db:
+            db.execute(
+                "CREATE TABLE atlas_source_precision("
+                "record_id TEXT PRIMARY KEY, source_date TEXT, precision TEXT, "
+                "session_display_name TEXT, source_kind TEXT, sensitive INTEGER DEFAULT 0, "
+                "fingerprint TEXT DEFAULT '')"
+            )
+            # Keyed by legacy request_id:0 while fingerprint matches TrueSpan span M9.1
+            db.execute(
+                "INSERT INTO atlas_source_precision VALUES(?,?,?,?,?,?,?)",
+                (
+                    "legacy-req:0",
+                    "2026-05-11",
+                    "minute",
+                    "fp-session",
+                    "legacy_quote_extract",
+                    1,
+                    fixtures.sha256_text("指纹回退敏感原文"),
+                ),
+            )
+            db.commit()
+
+        connect_calls = 0
+        orig_connect = real_sqlite3.connect
+
+        def counting_connect(*args, **kwargs):
+            nonlocal connect_calls
+            connect_calls += 1
+            return orig_connect(*args, **kwargs)
+
+        with patch("atlas.backends.mrmem_full.sqlite3.connect", side_effect=counting_connect):
+            ov = self.reader.overview({})
+        self.assertEqual(connect_calls, 1)
+        self.assertTrue(ov["sensitive_filtering"])
+        self.assertEqual([x["id"] for x in ov["items"]], ["m"])
+
+        rels = self.reader.products({"sensitive": "1"})["semantic_relations"]
+        kinds = [r["relation"] for r in rels]
+        self.assertIn("supersedes", kinds)
+        self.assertEqual(kinds.count("contradicts"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,7 @@ const heading = (title, caption) => `<header class="page-head"><h1>${esc(title)}
 const memory = item => `<article class="record"><p class="meta">${when(item.ts)}</p><h3><a href="${link('line',item.id)}">${esc(item.text)}</a></h3><a class="digest-source" href="${link('line',item.id)}">查看 SB 与证据 ↗</a></article>`;
 const segment = item => `<article class="record"><p class="meta">成熟段 · 保留来源版本顺序 ${esc(item.last_seq)}</p><p>${esc(item.summary)}</p><div class="actions">${item.member_ids.map((id,i)=>`<a href="${link('line',id)}">关联 SB ${i+1}</a>`).join(' · ')}</div></article>`;
 
-export function configureShell(mode) {
+export function configureShell(mode, toc) {
   if (mode !== 'mrmem') return;
   const nav = document.querySelector?.('.primary a[href="#/lines"]');
   if (nav) nav.innerHTML = '记忆过程 <span>02</span>';
@@ -22,8 +22,11 @@ export function configureShell(mode) {
   if (note) note.textContent = '沿着记忆过程理解，回到原文核对来源。';
   const sensitive = document.getElementById('sensitive');
   if (sensitive) {
-    sensitive.disabled = true;
-    sensitive.title = '当前 MR-Mem 接口未提供敏感分类过滤；按固定用户作用域读取';
+    const canFilter = Boolean(toc?.sensitive_filtering);
+    sensitive.disabled = !canFilter;
+    sensitive.title = canFilter
+      ? '切换显示本地精度库标记的敏感记录'
+      : '当前 MR-Mem 接口未提供敏感分类过滤；按固定用户作用域读取';
   }
 }
 

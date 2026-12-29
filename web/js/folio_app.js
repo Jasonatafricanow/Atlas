@@ -1,6 +1,39 @@
 /* 原文册界面。写入都走 ledger.js，页面上没有改第一版原文的路径。 */
 (async function () {
-  const loaded=await fetch('/api/folio').then(r=>{if(!r.ok)throw Error('原文册不可用');return r.json()});
+  var sessionBearer = '';
+  function getBearer() {
+    try { return globalThis.sessionStorage?.getItem('atlas-bearer-token') || sessionBearer; }
+    catch (e) { return sessionBearer; }
+  }
+  function setBearer(v) {
+    sessionBearer = v || '';
+    try {
+      if (sessionBearer) globalThis.sessionStorage?.setItem('atlas-bearer-token', sessionBearer);
+      else globalThis.sessionStorage?.removeItem('atlas-bearer-token');
+    } catch (e) {}
+  }
+  async function folioFetch(url, options) {
+    function send(tok) {
+      var opts = Object.assign({cache: 'no-store'}, options || {});
+      var hdrs = Object.assign({}, (options && options.headers) || {});
+      if (tok) hdrs.Authorization = 'Bearer ' + tok;
+      if (Object.keys(hdrs).length) opts.headers = hdrs;
+      return fetch(url, opts);
+    }
+    var tok = getBearer();
+    var response = await send(tok);
+    if (response.status === 401 && typeof globalThis.prompt === 'function') {
+      if (tok) setBearer('');
+      var entered = (globalThis.prompt('请输入 Atlas 访问令牌 (Bearer Token)：') || '').trim();
+      if (entered) {
+        setBearer(entered);
+        response = await send(entered);
+        if (response.status === 401) setBearer('');
+      }
+    }
+    return response;
+  }
+  const loaded=await folioFetch('/api/folio').then(r=>{if(!r.ok)throw Error(r.status===401?'需要有效的访问令牌 (Bearer Token)':'原文册不可用');return r.json()});
   window.FOLIO_SEED=loaded.doc;
   var KEY='folio.runtime.'+loaded.scope;
   let revision=loaded.revision;
@@ -129,7 +162,7 @@
   function persist() {
     state.dirty = true;
     const snapshot=JSON.parse(JSON.stringify(state.doc));
-    saveChain=saveChain.then(async()=>{const response=await fetch('/api/folio',{method:'POST',headers:{'Content-Type':'application/json','X-Atlas-Token':loaded.token},body:JSON.stringify({doc:snapshot,revision})});if(!response.ok)throw Error('保存冲突或原文不可修改，请导出当前副本再刷新');revision=(await response.json()).revision;document.getElementById('foot').textContent='旁注已保存到独立本地存储';}).catch(error=>{document.getElementById('foot').textContent=error.message;});
+    saveChain=saveChain.then(async()=>{const response=await folioFetch('/api/folio',{method:'POST',headers:{'Content-Type':'application/json','X-Atlas-Token':loaded.token},body:JSON.stringify({doc:snapshot,revision})});if(!response.ok)throw Error(response.status===401?'访问令牌无效或已过期，请刷新重试':'保存冲突或原文不可修改，请导出当前副本再刷新');revision=(await response.json()).revision;document.getElementById('foot').textContent='旁注已保存到独立本地存储';}).catch(error=>{document.getElementById('foot').textContent=error.message;});
   }
 
   function selectedRev(entry, qrev) {

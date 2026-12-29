@@ -24,15 +24,23 @@ from ._mrmem_common import (
     validate_base_url,
 )
 from ._mrmem_truespan import (
+    span_fingerprint,
     truespan_add,
     truespan_export_evidence,
     truespan_export_memories,
     truespan_export_segments,
     truespan_flush,
+    truespan_request_cache,
     truespan_search,
 )
 
-__all__ = ["MrMemSearch", "MrMemService", "NoRedirect", "is_local_or_private_host"]
+__all__ = [
+    "MrMemSearch",
+    "MrMemService",
+    "NoRedirect",
+    "is_local_or_private_host",
+    "span_fingerprint",
+]
 
 
 def _normalize_timestamp_ms(ts: Any) -> int:
@@ -73,6 +81,25 @@ def _normalize_add_messages(messages: list[dict[str, Any]]) -> list[dict[str, An
     return normalized
 
 
+def _preserve_truespan_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Validate messages and timestamps while preserving original ISO-8601 timezone offsets."""
+    preserved: list[dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            raise ValueError("each message must be an object")
+        item = dict(msg)
+        if "timestamp" in item:
+            raw_ts = item["timestamp"]
+            if raw_ts is None or (isinstance(raw_ts, str) and not raw_ts.strip()):
+                item.pop("timestamp", None)
+            else:
+                _normalize_timestamp_ms(raw_ts)
+                if isinstance(raw_ts, str):
+                    item["timestamp"] = raw_ts.strip()
+        preserved.append(item)
+    return preserved
+
+
 class MrMemService:
     """Unified MR-Mem v0.2 HTTP client for Atlas read/export/search/runtime routes."""
 
@@ -104,6 +131,7 @@ class MrMemService:
         self._sdk_val_err: type[BaseException] | None = None
         self._truespan_mode: bool | None = None
         self._last_user_id: str | None = None
+        self._seen_user_ids: list[str] = []
         self._opener = self._build_opener()
 
         if client is None:
@@ -199,15 +227,34 @@ class MrMemService:
         msg = str(exc)
         return "(404)" in msg or "HTTP 404" in msg
 
+    def request_cache(self):
+        return truespan_request_cache()
+
     def _remember_user(self, user_id: str | None) -> None:
         if isinstance(user_id, str) and user_id.strip():
-            self._last_user_id = user_id.strip()
+            uid = user_id.strip()
+            self._last_user_id = uid
+            if uid not in self._seen_user_ids:
+                self._seen_user_ids.append(uid)
+
+    def _ensure_engine_mode(self) -> None:
+        if self._truespan_mode is not None or self._injected_client is not None:
+            return
+        try:
+            resp = self._http_request("GET", "/health")
+        except PermissionError:
+            raise
+        except (OSError, ValueError):
+            return
+        if isinstance(resp, dict):
+            self._truespan_mode = resp.get("engine_mode") == "truespan_v41"
 
     def _run_with_truespan_fallback(
         self,
         legacy_call: Callable[[], Any],
         ts_call: Callable[[], Any],
     ) -> Any:
+        self._ensure_engine_mode()
         if self._truespan_mode is True:
             return ts_call()
         try:
@@ -236,6 +283,18 @@ class MrMemService:
         session_id: str,
         messages: list[dict[str, Any]],
         request_id: str | None = None,
+        inline_proposal: dict[str, Any] | None = None,
+        raw_compiler_output: str | None = None,
+        compile_profile: str | None = None,
+        source_kind: str | None = None,
+        facets: list[str] | None = None,
+        contradicts: list[str] | None = None,
+        forgets: list[str] | None = None,
+        updates: list[str] | None = None,
+        after: list[str] | None = None,
+        standing: bool | None = None,
+        occurred_at_hint: str | None = None,
+        defer_compile: bool | None = None,
     ) -> dict[str, Any]:
         self._remember_user(user_id)
         if self._injected_client is not None:
@@ -250,6 +309,7 @@ class MrMemService:
             if isinstance(request_id, str) and request_id.strip()
             else str(uuid.uuid4())
         )
+        ts_msgs = _preserve_truespan_messages(messages)
         norm_msgs = _normalize_add_messages(messages)
 
         def _legacy() -> dict[str, Any]:
@@ -276,8 +336,20 @@ class MrMemService:
                 self._http_request,
                 user_id=user_id,
                 session_id=session_id,
-                norm_messages=norm_msgs,
+                raw_messages=ts_msgs,
                 request_id=eff_request_id,
+                inline_proposal=inline_proposal,
+                raw_compiler_output=raw_compiler_output,
+                compile_profile=compile_profile,
+                source_kind=source_kind,
+                facets=facets,
+                contradicts=contradicts,
+                forgets=forgets,
+                updates=updates,
+                after=after,
+                standing=standing,
+                occurred_at_hint=occurred_at_hint,
+                defer_compile=defer_compile,
             ),
         )
 
@@ -292,10 +364,14 @@ class MrMemService:
             body = {"user_id": user_id} if user_id is not None else {}
             return self._http_request("POST", "/admin/flush", payload=body, use_admin_token=True)
 
-        eff_uid = user_id or self._last_user_id or "default"
+        targets = (
+            [user_id.strip()]
+            if isinstance(user_id, str) and user_id.strip()
+            else (list(self._seen_user_ids) or ["default"])
+        )
         return self._run_with_truespan_fallback(
             _legacy,
-            lambda: truespan_flush(self._http_request, user_id=eff_uid),
+            lambda: truespan_flush(self._http_request, user_ids=targets),
         )
 
     def call(self, route: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:

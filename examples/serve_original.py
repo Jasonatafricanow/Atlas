@@ -1,18 +1,19 @@
-"""Run the original Atlas UI against an MR-Mem v0.2 HTTP service.
+"""Run the original Atlas UI against an MR-Mem TrueSpan HTTP service.
 
 Supports either connecting to an already running remote/local MR-Mem service
-(--mrmem-url) or launching an embedded local MR-Mem HTTP host when --mrmem-data-dir
-is provided. Atlas never opens MR-Mem SQLite files directly.
+(--mrmem-url) or launching an embedded local MR-Mem TrueSpan HTTP host when
+--mrmem-data-dir is provided. Atlas never opens MR-Mem SQLite files directly.
 """
+
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
 import json
 import os
 import secrets
 import sys
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -22,9 +23,17 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--archive-file", type=Path, required=True)
     parser.add_argument("--folio-file", type=Path, required=True)
-    parser.add_argument("--data-dir", type=Path, help="Optional Atlas local directory containing atlas_precision.sqlite")
-    parser.add_argument("--mrmem-data-dir", type=Path, help="Optional local MR-Mem data dir to boot an embedded MR-Mem HTTP server")
-    parser.add_argument("--mrmem-url", help="Existing MR-Mem v0.2 HTTP(S) service root")
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        help="Optional Atlas local directory containing atlas_precision.sqlite",
+    )
+    parser.add_argument(
+        "--mrmem-data-dir",
+        type=Path,
+        help="Optional local MR-Mem data dir to boot an embedded MR-Mem HTTP server",
+    )
+    parser.add_argument("--mrmem-url", help="Existing MR-Mem HTTP(S) service root")
     parser.add_argument("--mrmem-token-env", help="Env var holding the MR-Mem bearer token")
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--user-id", required=True)
@@ -33,7 +42,9 @@ def main():
     parser.add_argument("--ready-file", type=Path)
     parser.add_argument("--runtime-config", type=Path)
     parser.add_argument("--runtime-writes", action="store_true")
-    parser.add_argument("--codex-read", action="store_true", help="enable explicit Terra medium query reading")
+    parser.add_argument(
+        "--codex-read", action="store_true", help="enable explicit Terra medium query reading"
+    )
     args = parser.parse_args()
 
     from atlas.codex_cli import CodexCli
@@ -74,13 +85,14 @@ def main():
         return
 
     if not args.mrmem_data_dir:
-        parser.error("specify --mrmem-url for an active MR-Mem service, or --mrmem-data-dir to launch one locally")
-    if args.runtime_writes and not args.runtime_config:
-        parser.error("--runtime-writes requires an explicit compiler configuration")
+        parser.error(
+            "specify --mrmem-url for an active MR-Mem service, or --mrmem-data-dir to launch one locally"
+        )
 
     from mr_mem_aml.config import RuntimeConfig
-    from mr_mem_aml.runtime import MemoryRuntime
-    from mr_mem_aml.server import RuntimeHost, build_server
+    from mr_mem_aml.server import build_server
+    from mr_mem_aml.truespan.runtime_modes import local_ngram_encode
+    from mr_mem_aml.truespan.tenant_pool import TenantTrueSpanPool
 
     token_env = "ATLAS_LOCAL_RUNTIME_TOKEN"
     os.environ[token_env] = secrets.token_urlsafe(32)
@@ -91,28 +103,30 @@ def main():
             host="127.0.0.1",
             port=args.native_port,
             auth_token_env=token_env,
+            admin_token_env=token_env,
         )
     else:
         cfg = RuntimeConfig(
             data_dir=args.mrmem_data_dir,
+            compiler={"type": "command", "argv": ["unused"]},
             host="127.0.0.1",
             port=args.native_port,
             auth_token_env=token_env,
-            compiler={
-                "type": "command",
-                "argv": [sys.executable, "-c", "raise RuntimeError('Preservation mode has no compiler configured')"],
-            },
-            path_a_engine="tree",
-            placement="points",
-            raw_base=True,
-            compile_before_search=False,
-            embedding=None,
-            hyde="off",
-            decision=None,
-            line_read={"raw_fill": 0, "hit_anchors": True},
+            admin_token_env=token_env,
+            tenant_isolation="per_user",
         )
-    host = RuntimeHost(lambda: MemoryRuntime(cfg))
-    native = build_server(cfg, host)
+    truespan_pool = TenantTrueSpanPool(
+        data_dir=cfg.data_dir,
+        tenant_isolation=cfg.tenant_isolation,
+        compile_profile=cfg.compile_profile,
+        encode_fn=local_ngram_encode,
+        encoder_id="local-char-word-ngram-v1",
+        vector_dim=512,
+        add_fallback_mode="deterministic" if not args.runtime_config else None,
+        sleep_llm_fn=None,
+        decision_filter=None,
+    )
+    native = build_server(cfg, truespan_service=truespan_pool)
     worker = threading.Thread(target=native.serve_forever, daemon=True)
     worker.start()
     try:
@@ -148,7 +162,7 @@ def main():
     finally:
         native.shutdown()
         native.server_close()
-        host.close()
+        truespan_pool.close()
         worker.join()
 
 

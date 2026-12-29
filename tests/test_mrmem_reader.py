@@ -298,6 +298,7 @@ class MockMrMemV02Server:
                     "compiler_version": mem["compiler_version"],
                     "attributes": dict(mem["attributes"]),
                     "supports_memory_ids": list(mem["supports_memory_ids"]),
+                    "supersedes_memory_ids": list(mem.get("supersedes_memory_ids") or []),
                     "contradicts_memory_ids": list(mem["contradicts_memory_ids"]),
                     "source_refs": refs,
                     "segments": segs_by_mem.get(mid, []) if include_segments else [],

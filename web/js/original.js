@@ -1,10 +1,22 @@
 (async()=>{
 'use strict';
 
-let runtimeToken='',runtimeVersion=0,nativeEvidenceVersion=0;
+let runtimeToken='',runtimeVersion=0,nativeEvidenceVersion=0,sessionBearer='';
+function getBearer(){try{return globalThis.sessionStorage?.getItem('atlas-bearer-token')||sessionBearer;}catch{return sessionBearer;}}
+function setBearer(v){sessionBearer=v||'';try{if(sessionBearer)globalThis.sessionStorage?.setItem('atlas-bearer-token',sessionBearer);else globalThis.sessionStorage?.removeItem('atlas-bearer-token');}catch{}}
 async function request(path, body) {
-  const response=await fetch(path,body===undefined?{cache:'no-store'}:{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json','X-Atlas-Token':runtimeToken},body:JSON.stringify(body)});
-  if(!response.ok)throw Error(({403:'当前操作未启用或权限校验失败',404:'当前数据或能力尚未配置',409:'记录冲突或证据已失效',503:'后端暂不可用'}[response.status]||'读取失败')+' ('+response.status+')');
+  const send=tok=>{
+    const headers={...(tok?{Authorization:'Bearer '+tok}:{}),...(body===undefined?{}:{'Content-Type':'application/json','X-Atlas-Token':runtimeToken})};
+    const opts={cache:'no-store',...(Object.keys(headers).length?{headers}:{}),...(body===undefined?{}:{method:'POST',body:JSON.stringify(body)})};
+    return fetch(path,opts);
+  };
+  let tok=getBearer(),response=await send(tok);
+  if(response.status===401&&typeof globalThis.prompt==='function'){
+    if(tok)setBearer('');
+    const entered=(globalThis.prompt('请输入 Atlas 访问令牌 (Bearer Token)：')||'').trim();
+    if(entered){setBearer(entered);response=await send(entered);if(response.status===401)setBearer('');}
+  }
+  if(!response.ok)throw Error(({401:'需要有效的访问令牌 (Bearer Token)',403:'当前操作未启用或权限校验失败',404:'当前数据或能力尚未配置',409:'记录冲突或证据已失效',503:'后端暂不可用'}[response.status]||'读取失败')+' ('+response.status+')');
   return response.json();
 }
 
@@ -497,14 +509,18 @@ async function runtimeSources(){
 }
 async function runtimeOperations(){
   ++runtimeVersion;const root=runtimeShell('后端管理','健康检查不调用模型。Add 和补编只由显式操作触发，费用与行为遵循 MR-Mem 服务配置。');
-  root.innerHTML=`<p>原生存储：${caps.storage?'已配置':'未配置'} · 服务：${caps.service?'已配置':'未配置'} · 写操作：${caps.mutations?'已启用':'未启用'}</p><button id="runtime-health">检查健康状态</button><pre id="runtime-status"></pre><form id="runtime-add"><h2>新增消息</h2><label>会话 ID <input name="session" required></label><label>请求 ID（重试保持相同）<input name="request" required value="${safe(crypto.randomUUID())}"></label><label>消息时间（可留空）<input name="timestamp" placeholder="ISO 8601"></label><label>原文<textarea name="content" rows="6" required></textarea></label><button ${caps.mutations?'':'disabled'}>提交到 MR-Mem</button></form><h2 class="runtime-section">补编待处理窗口</h2><p>现有服务的 Flush 作用于整个实例的所有待处理用户，不仅是当前作用域。</p><label><input type="checkbox" id="runtime-flush-all"> 我确认编译当前实例的全部待处理窗口</label><button id="runtime-flush" disabled>执行实例补编</button><p id="runtime-result" role="status"></p>`;
+  root.innerHTML=`<p>原生存储：${caps.storage?'已配置':'未配置'} · 服务：${caps.service?'已配置':'未配置'} · 写操作：${caps.mutations?'已启用':'未启用'}</p><button id="runtime-health">检查健康状态</button><pre id="runtime-status"></pre><form id="runtime-add"><h2>新增消息</h2><label>会话 ID <input name="session" required></label><label>请求 ID（重试保持相同）<input name="request" required value="${safe(crypto.randomUUID())}"></label><label>消息时间（可留空）<input name="timestamp" placeholder="ISO 8601"></label><label>显式治理动作（可选）<select name="gov_action"><option value="">交由 MR-Mem 原生编译器判断</option><option value="forgets">显式遗忘目标 SB (forgets)</option><option value="updates">显式更新取代目标 SB (updates)</option><option value="contradicts">显式标记矛盾目标 SB (contradicts)</option></select></label><label>治理目标 SB ID（可选，多个用空格或逗号分隔）<input name="gov_targets" placeholder="例如 N1 N2"></label><label>原文<textarea name="content" rows="6" required></textarea></label><button ${caps.mutations?'':'disabled'}>提交到 MR-Mem</button></form><h2 class="runtime-section">补编待处理窗口</h2><p>现有服务的 Flush 作用于整个实例的所有待处理用户，不仅是当前作用域。</p><label><input type="checkbox" id="runtime-flush-all"> 我确认编译当前实例的全部待处理窗口</label><button id="runtime-flush" disabled>执行实例补编</button><p id="runtime-result" role="status"></p>`;
   document.getElementById('runtime-health').disabled=!caps.service;
   const statusElement=document.getElementById('runtime-status');
   document.getElementById('runtime-health').onclick=async()=>{try{const health=await request('/api/runtime/health');if(statusElement.isConnected)statusElement.textContent=JSON.stringify(health,null,2)}catch(error){if(statusElement.isConnected)statusElement.textContent=error.message}};
   const resultElement=document.getElementById('runtime-result');const result=()=>resultElement;
   document.getElementById('runtime-add').onsubmit=async e=>{e.preventDefault();if(!caps.mutations)return;const form=e.target;const fields=new FormData(form);const message={role:'user',content:fields.get('content')};if(fields.get('timestamp'))message.timestamp=fields.get('timestamp');
+    const payload={request_id:fields.get('request'),session_id:fields.get('session'),messages:[message]};
+    const govAction=String(fields.get('gov_action')||'').trim();
+    const govTargets=String(fields.get('gov_targets')||'').replaceAll(',',' ').split(' ').map(s=>s.trim()).filter(Boolean);
+    if(govAction&&govTargets.length)payload[govAction]=govTargets;
     const button=form.querySelector('button');button.disabled=true;result().textContent='正在提交…';
-    try{const response=await request('/api/runtime/add',{request_id:fields.get('request'),session_id:fields.get('session'),messages:[message]});result().textContent=JSON.stringify(response);}
+    try{const response=await request('/api/runtime/add',payload);result().textContent=JSON.stringify(response);}
     catch(error){result().textContent=error.message;}finally{button.disabled=false;}
   };
   document.getElementById('runtime-flush-all').onchange=e=>{document.getElementById('runtime-flush').disabled=!e.target.checked||!caps.mutations};

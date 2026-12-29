@@ -377,6 +377,221 @@ class SearchTests(unittest.TestCase):
                 srv.shutdown()
                 th.join()
 
+    def test_truespan_zero_regex_native_governance_pushdown_and_request_cache(self):
+        """Verify truespan_add sends zero fake inline_proposal by default, preserves +08:00
+        timestamps, forwards structured forgets/updates/contradicts, flushes all seen users,
+        pushes sb_ids/max_blocks=2000/include_project_tree=False, and deduplicates per request."""
+        from atlas.backends.mrmem_full import MrMemFull
+
+        add_bodies: list[dict] = []
+        sleep_users: list[str] = []
+        timeline_bodies: list[dict] = []
+        blocks = [
+            {
+                "global_id": "N515",
+                "session_id": "s-scale",
+                "text": "预算 ¥12,500.50，延迟 45.5ms，成功率 99.9%",
+                "timestamp": "2026-05-11T01:30:00+08:00",
+                "occurred_at_hint": "2026-05-11",
+                "standing": False,
+                "facets": [],
+                "spans": ["M515.1"],
+                "after": ["N514"],
+                "updates": ["N510"],
+                "updated_by": [],
+                "contradicts": ["N512"],
+                "contradicted_by": ["N512"],
+            },
+            {
+                "global_id": "N514",
+                "session_id": "s-scale",
+                "text": "前置观察记录",
+                "timestamp": "2026-05-10T20:00:00+08:00",
+                "occurred_at_hint": "2026-05-10",
+                "standing": False,
+                "facets": [],
+                "spans": ["M514.1"],
+                "after": [],
+                "updates": [],
+                "updated_by": [],
+                "contradicts": [],
+                "contradicted_by": [],
+            },
+            {
+                "global_id": "N512",
+                "session_id": "s-scale",
+                "text": "矛盾对照记录",
+                "timestamp": "2026-05-09T20:00:00+08:00",
+                "occurred_at_hint": "2026-05-09",
+                "standing": False,
+                "facets": [],
+                "spans": ["M512.1"],
+                "after": [],
+                "updates": [],
+                "updated_by": [],
+                "contradicts": ["N515"],
+                "contradicted_by": ["N515"],
+            },
+            {
+                "global_id": "N510",
+                "session_id": "s-scale",
+                "text": "已被取代的旧预算记录",
+                "timestamp": "2026-05-08T20:00:00+08:00",
+                "occurred_at_hint": "2026-05-08",
+                "standing": False,
+                "facets": [],
+                "spans": ["M514.1"],
+                "after": [],
+                "updates": [],
+                "updated_by": ["N515"],
+                "contradicts": [],
+                "contradicted_by": [],
+            },
+        ]
+        spans = [
+            {
+                "span_id": "M515.1",
+                "session_id": "s-scale",
+                "role": "user",
+                "timestamp": "2026-05-11T01:30:00+08:00",
+                "time_given": True,
+                "full_text": "预算 ¥12,500.50，延迟 45.5ms，成功率 99.9%",
+            },
+            {
+                "span_id": "M514.1",
+                "session_id": "s-scale",
+                "role": "user",
+                "timestamp": "2026-05-10T20:00:00+08:00",
+                "time_given": True,
+                "full_text": "前置观察记录",
+            },
+            {
+                "span_id": "M512.1",
+                "session_id": "s-scale",
+                "role": "user",
+                "timestamp": "2026-05-09T20:00:00+08:00",
+                "time_given": True,
+                "full_text": "矛盾对照记录",
+            },
+        ]
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _reply(self, code: int, payload: dict):
+                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path == "/health":
+                    return self._reply(200, {"status": "ok", "engine_mode": "truespan_v41"})
+                return self._reply(404, {"error": "not found"})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.path == "/v1/memory/add":
+                    add_bodies.append(body)
+                    return self._reply(
+                        200,
+                        {
+                            "status": "committed",
+                            "window_id": "W1",
+                            "touched_ids": ["N515"],
+                            "span_ids": ["M515.1"],
+                            "deduped_existing_span_ids": ["M514.1"],
+                        },
+                    )
+                if self.path == "/v1/memory/sleep":
+                    sleep_users.append(body["user_id"])
+                    return self._reply(200, {"status": "ok", "healthy": True})
+                if self.path == "/v1/memory/export_timeline":
+                    timeline_bodies.append(body)
+                    wanted = set(body.get("sb_ids") or [])
+                    sub = [b for b in blocks if not wanted or b["global_id"] in wanted]
+                    return self._reply(
+                        200,
+                        {
+                            "engine_mode": "truespan_v41",
+                            "blocks": sub,
+                            "spans": spans,
+                            "stretches": [],
+                        },
+                    )
+                return self._reply(404, {"error": "not found"})
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as srv:
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            svc = MrMemService(f"http://127.0.0.1:{srv.server_port}", token="ts-tok")
+            svc._sdk_client = None
+            try:
+                # Lazy /health probe switches straight to /v1/memory/add with zero 404 on /add
+                res = svc.add(
+                    user_id="user-alpha",
+                    session_id="s-scale",
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": "预算 ¥12,500.50，延迟 45.5ms，成功率 99.9%",
+                            "timestamp": "2026-05-11T01:30:00+08:00",
+                        }
+                    ],
+                )
+                self.assertEqual(res["span_ids"], ["M515.1"])
+                self.assertEqual(res["deduped_existing_span_ids"], ["M514.1"])
+                self.assertNotIn("inline_proposal", add_bodies[0])
+                self.assertEqual(
+                    add_bodies[0]["messages"][0]["timestamp"], "2026-05-11T01:30:00+08:00"
+                )
+
+                # Explicit structured governance fields translate into BodySemanticProposal
+                svc.add(
+                    user_id="user-beta",
+                    session_id="s-gov",
+                    messages=[{"role": "user", "content": "forget N512"}],
+                    forgets=["N512"],
+                )
+                gov_item = add_bodies[1]["inline_proposal"]["items"][0]
+                self.assertEqual(gov_item["action"], "forgets")
+                self.assertEqual(gov_item["forgets"], ["N512"])
+
+                # flush(user_id=None) flushes all tracked users in TrueSpan mode
+                fl = svc.flush(user_id=None)
+                self.assertTrue(fl["ok"])
+                self.assertEqual(set(sleep_users), {"user-alpha", "user-beta"})
+
+                # Detail pushes sb_ids=["N515"], include_project_tree=False, max_blocks=2000
+                full = MrMemFull("user-alpha", svc)
+                timeline_bodies.clear()
+                det = full.detail({"id": "N515"})
+                self.assertIn("¥12,500.50", det["text"])
+                self.assertTrue(any(b.get("sb_ids") == ["N515"] for b in timeline_bodies))
+                self.assertTrue(
+                    all(b.get("include_project_tree") is False for b in timeline_bodies)
+                )
+                self.assertTrue(all(b.get("max_blocks") == 2000 for b in timeline_bodies))
+
+                # Request-scoped ContextVar cache deduplicates export_timeline inside graph()
+                timeline_bodies.clear()
+                gr = full.graph({})
+                self.assertTrue(gr["available"])
+                self.assertEqual(len(timeline_bodies), 1)
+                edge_kinds = {
+                    (e["parent_node_id"], e["child_node_id"], e["kind"]) for e in gr["edges"]
+                }
+                self.assertIn(("N515", "N514", "supports"), edge_kinds)
+                self.assertIn(("N515", "N510", "supersedes"), edge_kinds)
+                contradicts_edges = [e for e in gr["edges"] if e["kind"] == "contradicts"]
+                self.assertEqual(len(contradicts_edges), 1)
+            finally:
+                srv.shutdown()
+                th.join()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -97,11 +97,30 @@ class FullApp:
                     raise ValueError('message contains credentials')
             # The browser cannot switch the configured user scope.
             if hasattr(self.service, 'add'):
+                opt_kwargs = {
+                    k: payload[k]
+                    for k in (
+                        'inline_proposal',
+                        'raw_compiler_output',
+                        'compile_profile',
+                        'source_kind',
+                        'facets',
+                        'contradicts',
+                        'forgets',
+                        'updates',
+                        'after',
+                        'standing',
+                        'occurred_at_hint',
+                        'defer_compile',
+                    )
+                    if k in payload and payload[k] is not None
+                }
                 return self.service.add(
                     user_id=self.user_id,
                     session_id=payload.get('session_id', 'default'),
                     messages=payload.get('messages', []),
                     request_id=payload.get('request_id'),
+                    **opt_kwargs,
                 )
             return self.service.call('add', dict(payload, user_id=self.user_id))
         if route == 'runtime/flush':

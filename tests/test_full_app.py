@@ -154,13 +154,34 @@ class FullTests(unittest.TestCase):
                     client.close()
 
             origin = f"http://127.0.0.1:{server.server_port}"
-            # Unauthenticated callers cannot fetch CSRF token or HTML or POST
-            for route in ("/", "/folio.html", "/api/runtime/capabilities", "/api/archive/data"):
+            # Static shells return 200 unauthenticated with hardened CSP and 0 CSRF/data leakage
+            for shell in ("/", "/folio.html", "/app.html"):
+                status, hdrs, raw = call("GET", shell)
+                self.assertEqual(status, 200, shell)
+                self.assertNotIn(server.full_app.token.encode(), raw)
+                if shell == "/":
+                    self.assertIn("style-src-elem 'self'", hdrs["Content-Security-Policy"])
+                else:
+                    self.assertNotIn("'unsafe-inline'", hdrs["Content-Security-Policy"])
+                self.assertEqual(
+                    call("GET", shell, {"Authorization": "Bearer wrong"})[0], 401, shell
+                )
+                self.assertEqual(
+                    call("GET", shell, {"Authorization": "Bearer café"})[0], 401, shell
+                )
+
+            # Unauthenticated callers cannot fetch /api/* or CSRF token or POST
+            for route in ("/api/runtime/capabilities", "/api/archive/data", "/api/folio"):
                 status, _, raw = call("GET", route)
                 self.assertEqual(status, 401, route)
                 self.assertNotIn(server.full_app.token.encode(), raw)
             self.assertEqual(
-                call("POST", "/api/folio", {"Origin": origin, "X-Atlas-Token": server.full_app.token}, "{}")[0],
+                call(
+                    "POST",
+                    "/api/folio",
+                    {"Origin": origin, "X-Atlas-Token": server.full_app.token},
+                    "{}",
+                )[0],
                 401,
             )
 
@@ -315,6 +336,39 @@ class FullTests(unittest.TestCase):
         sample_cred = "pass" + "word=fictional_val"
         with self.assertRaises(ValueError):
             app.post("runtime/add", dict(messages=[dict(content=sample_cred)]))
+
+    def test_runtime_add_forwards_structured_governance_and_enforces_user_id(self):
+        captured: dict[str, object] = {}
+
+        class CaptureService:
+            def add(inner, **kwargs):
+                captured.update(kwargs)
+                return {"ok": True, "touched_ids": ["N2"]}
+
+        app = FullApp(
+            self.archive,
+            data_dir=self.root,
+            user_id="fiction-user",
+            service=CaptureService(),
+            runtime_writes=True,
+        )
+        res = app.post(
+            "runtime/add",
+            {
+                "user_id": "spoofed-other-user",
+                "session_id": "sess-gov",
+                "request_id": "req-gov-1",
+                "messages": [{"role": "user", "content": "请撤回之前关于 OBSIDIAN 的记录"}],
+                "forgets": ["N1"],
+                "updates": ["N0"],
+                "contradicts": ["N9"],
+            },
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(captured["user_id"], "fiction-user")
+        self.assertEqual(captured["forgets"], ["N1"])
+        self.assertEqual(captured["updates"], ["N0"])
+        self.assertEqual(captured["contradicts"], ["N9"])
 
 
 if __name__ == "__main__":
