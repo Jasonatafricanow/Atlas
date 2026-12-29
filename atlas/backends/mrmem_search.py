@@ -7,7 +7,9 @@ zero-dependency stdlib urllib transport with identical wire semantics.
 from __future__ import annotations
 
 import urllib.request
+import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from ._mrmem_common import (
@@ -23,6 +25,44 @@ from ._mrmem_common import (
 )
 
 __all__ = ["MrMemSearch", "MrMemService", "NoRedirect", "is_local_or_private_host"]
+
+
+def _normalize_timestamp_ms(ts: Any) -> int:
+    if isinstance(ts, bool):
+        raise ValueError("timestamp must be Unix milliseconds or ISO-8601 string")
+    if isinstance(ts, int):
+        return ts
+    if isinstance(ts, float):
+        return round(ts)
+    if isinstance(ts, str):
+        cleaned = ts.strip()
+        if cleaned.lstrip("+-").isdigit():
+            return int(cleaned)
+        iso = cleaned[:-1] + "+00:00" if cleaned.endswith(("Z", "z")) else cleaned
+        try:
+            dt = datetime.fromisoformat(iso)
+        except ValueError as exc:
+            raise ValueError(f"invalid ISO-8601 timestamp: {ts!r}") from exc
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return round(dt.timestamp() * 1000)
+    raise ValueError(f"unsupported timestamp type: {type(ts).__name__}")
+
+
+def _normalize_add_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            raise ValueError("each message must be an object")
+        item = dict(msg)
+        if "timestamp" in item:
+            raw_ts = item["timestamp"]
+            if raw_ts is None or (isinstance(raw_ts, str) and not raw_ts.strip()):
+                item.pop("timestamp", None)
+            else:
+                item["timestamp"] = _normalize_timestamp_ms(raw_ts)
+        normalized.append(item)
+    return normalized
 
 
 class MrMemService:
@@ -175,13 +215,17 @@ class MrMemService:
                     request_id=request_id,
                 )
             )
+        eff_request_id = (
+            request_id.strip()
+            if isinstance(request_id, str) and request_id.strip()
+            else str(uuid.uuid4())
+        )
         body: dict[str, Any] = {
+            "request_id": eff_request_id,
             "user_id": user_id,
             "session_id": session_id,
-            "messages": list(messages),
+            "messages": _normalize_add_messages(messages),
         }
-        if request_id is not None:
-            body["request_id"] = request_id
         return self._http_request("POST", "/add", payload=body)
 
     def flush(self, *, user_id: str | None = None) -> dict[str, Any]:

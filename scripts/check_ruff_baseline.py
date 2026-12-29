@@ -23,13 +23,35 @@ def _run_ruff() -> list[dict[str, object]]:
     base = [bin_path] if bin_path else [sys.executable, "-m", "ruff"]
     findings: list[dict[str, object]] = []
     for args in SCANS:
-        proc = subprocess.run(
-            [*base, *args], cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=False
-        )
-        if proc.returncode not in {0, 1}:
-            sys.stderr.write(proc.stdout + proc.stderr)
-            raise SystemExit(proc.returncode)
-        findings.extend(json.loads(proc.stdout or "[]"))
+        try:
+            proc = subprocess.run(
+                [*base, *args],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+        except OSError as exc:
+            print(f"Failed to execute ruff ({base[0]}): {exc}", file=sys.stderr)
+            raise SystemExit(2) from None
+        raw_out = (proc.stdout or "").strip()
+        if proc.returncode not in {0, 1} or not raw_out:
+            detail = (proc.stdout or "") + (proc.stderr or "")
+            sys.stderr.write(
+                detail or f"ruff exited with code {proc.returncode} and empty JSON output\n"
+            )
+            raise SystemExit(proc.returncode if proc.returncode not in {0, None} else 2)
+        try:
+            parsed = json.loads(raw_out)
+        except json.JSONDecodeError as exc:
+            sys.stderr.write((proc.stdout or "") + (proc.stderr or ""))
+            print(f"Invalid JSON output from ruff: {exc}", file=sys.stderr)
+            raise SystemExit(proc.returncode if proc.returncode not in {0, None} else 2) from None
+        if not isinstance(parsed, list):
+            print("Unexpected non-list JSON output from ruff", file=sys.stderr)
+            raise SystemExit(2)
+        findings.extend(parsed)
     return findings
 
 
