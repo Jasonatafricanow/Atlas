@@ -23,6 +23,14 @@ from ._mrmem_common import (
     resolve_bearer_token,
     validate_base_url,
 )
+from ._mrmem_truespan import (
+    truespan_add,
+    truespan_export_evidence,
+    truespan_export_memories,
+    truespan_export_segments,
+    truespan_flush,
+    truespan_search,
+)
 
 __all__ = ["MrMemSearch", "MrMemService", "NoRedirect", "is_local_or_private_host"]
 
@@ -94,6 +102,8 @@ class MrMemService:
         self._sdk_errors: tuple[type[BaseException], ...] = ()
         self._sdk_auth_err: type[BaseException] | None = None
         self._sdk_val_err: type[BaseException] | None = None
+        self._truespan_mode: bool | None = None
+        self._last_user_id: str | None = None
         self._opener = self._build_opener()
 
         if client is None:
@@ -184,12 +194,40 @@ class MrMemService:
 
     # -- core runtime methods -------------------------------------------
 
+    @staticmethod
+    def _is_not_found_os_error(exc: OSError) -> bool:
+        msg = str(exc)
+        return "(404)" in msg or "HTTP 404" in msg
+
+    def _remember_user(self, user_id: str | None) -> None:
+        if isinstance(user_id, str) and user_id.strip():
+            self._last_user_id = user_id.strip()
+
+    def _run_with_truespan_fallback(
+        self,
+        legacy_call: Callable[[], Any],
+        ts_call: Callable[[], Any],
+    ) -> Any:
+        if self._truespan_mode is True:
+            return ts_call()
+        try:
+            return legacy_call()
+        except OSError as exc:
+            if self._truespan_mode is None and self._is_not_found_os_error(exc):
+                self._truespan_mode = True
+                return ts_call()
+            raise
+
     def health(self) -> dict[str, Any]:
         if self._injected_client is not None:
             return self._injected_client.health()
-        if self._sdk_client is not None:
-            return self._call_sdk(lambda sdk: sdk.health())
-        return self._http_request("GET", "/health")
+        if self._sdk_client is not None and self._truespan_mode is not True:
+            resp = self._call_sdk(lambda sdk: sdk.health())
+        else:
+            resp = self._http_request("GET", "/health")
+        if isinstance(resp, dict):
+            self._truespan_mode = resp.get("engine_mode") == "truespan_v41"
+        return resp
 
     def add(
         self,
@@ -199,6 +237,7 @@ class MrMemService:
         messages: list[dict[str, Any]],
         request_id: str | None = None,
     ) -> dict[str, Any]:
+        self._remember_user(user_id)
         if self._injected_client is not None:
             return self._injected_client.add(
                 user_id=user_id,
@@ -206,35 +245,58 @@ class MrMemService:
                 messages=messages,
                 request_id=request_id,
             )
-        if self._sdk_client is not None:
-            return self._call_sdk(
-                lambda sdk: sdk.add(
-                    user_id=user_id,
-                    session_id=session_id,
-                    messages=messages,
-                    request_id=request_id,
-                )
-            )
         eff_request_id = (
             request_id.strip()
             if isinstance(request_id, str) and request_id.strip()
             else str(uuid.uuid4())
         )
-        body: dict[str, Any] = {
-            "request_id": eff_request_id,
-            "user_id": user_id,
-            "session_id": session_id,
-            "messages": _normalize_add_messages(messages),
-        }
-        return self._http_request("POST", "/add", payload=body)
+        norm_msgs = _normalize_add_messages(messages)
+
+        def _legacy() -> dict[str, Any]:
+            if self._sdk_client is not None:
+                return self._call_sdk(
+                    lambda sdk: sdk.add(
+                        user_id=user_id,
+                        session_id=session_id,
+                        messages=norm_msgs,
+                        request_id=eff_request_id,
+                    )
+                )
+            body: dict[str, Any] = {
+                "request_id": eff_request_id,
+                "user_id": user_id,
+                "session_id": session_id,
+                "messages": norm_msgs,
+            }
+            return self._http_request("POST", "/add", payload=body)
+
+        return self._run_with_truespan_fallback(
+            _legacy,
+            lambda: truespan_add(
+                self._http_request,
+                user_id=user_id,
+                session_id=session_id,
+                norm_messages=norm_msgs,
+                request_id=eff_request_id,
+            ),
+        )
 
     def flush(self, *, user_id: str | None = None) -> dict[str, Any]:
+        self._remember_user(user_id)
         if self._injected_client is not None:
             return self._injected_client.flush(user_id=user_id)
-        if self._sdk_client is not None:
-            return self._call_sdk(lambda sdk: sdk.flush(user_id=user_id))
-        body = {"user_id": user_id} if user_id is not None else {}
-        return self._http_request("POST", "/admin/flush", payload=body, use_admin_token=True)
+
+        def _legacy() -> dict[str, Any]:
+            if self._sdk_client is not None:
+                return self._call_sdk(lambda sdk: sdk.flush(user_id=user_id))
+            body = {"user_id": user_id} if user_id is not None else {}
+            return self._http_request("POST", "/admin/flush", payload=body, use_admin_token=True)
+
+        eff_uid = user_id or self._last_user_id or "default"
+        return self._run_with_truespan_fallback(
+            _legacy,
+            lambda: truespan_flush(self._http_request, user_id=eff_uid),
+        )
 
     def call(self, route: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         """Backward-compatible low-level route dispatch."""
@@ -273,6 +335,7 @@ class MrMemService:
         as_of: str | None = None,
         policy_profile: str | None = None,
     ) -> list[dict[str, Any]]:
+        self._remember_user(user_id)
         profile = policy_profile or self.policy_profile
         limit = max(1, min(100, int(top_k)))
         if self._injected_client is not None:
@@ -289,32 +352,45 @@ class MrMemService:
                 res = self._injected_client.search(user_id, query, top_k=limit)
                 if isinstance(res, list):
                     res = {"data": res}
-        elif self._sdk_client is not None:
-            res = self._call_sdk(
-                lambda sdk: sdk.search_clean(
-                    query,
-                    user_id=user_id,
-                    top_k=limit,
-                    as_of=as_of,
-                    policy_profile=profile,
-                    search_mode="path_a",
-                    read_profile="elastic",
-                )
-            )
         else:
-            body: dict[str, Any] = {
-                "user_id": user_id,
-                "query": query,
-                "top_k": limit,
-                "profile": "elastic",
-            }
-            if as_of is not None:
-                body["as_of"] = as_of
-            headers = {
-                "X-MRMem-Policy-Profile": profile,
-                "X-MRMem-Search-Mode": "path_a",
-            }
-            res = self._http_request("POST", "/search", payload=body, extra_headers=headers)
+
+            def _legacy_search() -> dict[str, Any]:
+                if self._sdk_client is not None:
+                    return self._call_sdk(
+                        lambda sdk: sdk.search_clean(
+                            query,
+                            user_id=user_id,
+                            top_k=limit,
+                            as_of=as_of,
+                            policy_profile=profile,
+                            search_mode="path_a",
+                            read_profile="elastic",
+                        )
+                    )
+                body: dict[str, Any] = {
+                    "user_id": user_id,
+                    "query": query,
+                    "top_k": limit,
+                    "profile": "elastic",
+                }
+                if as_of is not None:
+                    body["as_of"] = as_of
+                headers = {
+                    "X-MRMem-Policy-Profile": profile,
+                    "X-MRMem-Search-Mode": "path_a",
+                }
+                return self._http_request("POST", "/search", payload=body, extra_headers=headers)
+
+            res = self._run_with_truespan_fallback(
+                _legacy_search,
+                lambda: truespan_search(
+                    self._http_request,
+                    user_id=user_id,
+                    query=query,
+                    limit=limit,
+                    as_of=as_of,
+                ),
+            )
 
         if not isinstance(res, dict) or not isinstance(res.get("data"), list):
             raise OSError("MR-Mem search response invalid")
@@ -347,6 +423,7 @@ class MrMemService:
         limit: int = 50,
         policy_profile: str | None = None,
     ) -> dict[str, Any]:
+        self._remember_user(user_id)
         profile = policy_profile or self.policy_profile
         if self._injected_client is not None:
             return self._injected_client.export_memories(
@@ -361,41 +438,59 @@ class MrMemService:
                 limit=limit,
                 policy_profile=profile,
             )
-        if self._sdk_client is not None:
-            return self._call_sdk(
-                lambda sdk: sdk.export_memories(
-                    user_id=user_id,
-                    as_of=as_of,
-                    occurred_from=occurred_from,
-                    occurred_to=occurred_to,
-                    memory_ids=memory_ids,
-                    active_only=active_only,
-                    include_segments=include_segments,
-                    offset=offset,
-                    limit=limit,
-                    policy_profile=profile,
+
+        def _legacy_mems() -> dict[str, Any]:
+            if self._sdk_client is not None:
+                return self._call_sdk(
+                    lambda sdk: sdk.export_memories(
+                        user_id=user_id,
+                        as_of=as_of,
+                        occurred_from=occurred_from,
+                        occurred_to=occurred_to,
+                        memory_ids=memory_ids,
+                        active_only=active_only,
+                        include_segments=include_segments,
+                        offset=offset,
+                        limit=limit,
+                        policy_profile=profile,
+                    )
                 )
+            body: dict[str, Any] = {
+                "user_id": user_id,
+                "active_only": bool(active_only),
+                "include_segments": bool(include_segments),
+                "offset": int(offset),
+                "limit": int(limit),
+            }
+            if as_of is not None:
+                body["as_of"] = as_of
+            if occurred_from is not None:
+                body["occurred_from"] = occurred_from
+            if occurred_to is not None:
+                body["occurred_to"] = occurred_to
+            if memory_ids is not None:
+                body["memory_ids"] = list(memory_ids)
+            return self._http_request(
+                "POST",
+                "/v1/export/memories",
+                payload=body,
+                extra_headers={"X-MRMem-Policy-Profile": profile},
             )
-        body: dict[str, Any] = {
-            "user_id": user_id,
-            "active_only": bool(active_only),
-            "include_segments": bool(include_segments),
-            "offset": int(offset),
-            "limit": int(limit),
-        }
-        if as_of is not None:
-            body["as_of"] = as_of
-        if occurred_from is not None:
-            body["occurred_from"] = occurred_from
-        if occurred_to is not None:
-            body["occurred_to"] = occurred_to
-        if memory_ids is not None:
-            body["memory_ids"] = list(memory_ids)
-        return self._http_request(
-            "POST",
-            "/v1/export/memories",
-            payload=body,
-            extra_headers={"X-MRMem-Policy-Profile": profile},
+
+        return self._run_with_truespan_fallback(
+            _legacy_mems,
+            lambda: truespan_export_memories(
+                self._http_request,
+                user_id=user_id,
+                as_of=as_of,
+                occurred_from=occurred_from,
+                occurred_to=occurred_to,
+                memory_ids=memory_ids,
+                active_only=active_only,
+                include_segments=include_segments,
+                offset=offset,
+                limit=limit,
+            ),
         )
 
     def export_segments(
@@ -407,6 +502,7 @@ class MrMemService:
         limit: int = 50,
         policy_profile: str | None = None,
     ) -> dict[str, Any]:
+        self._remember_user(user_id)
         profile = policy_profile or self.policy_profile
         if self._injected_client is not None:
             return self._injected_client.export_segments(
@@ -416,28 +512,41 @@ class MrMemService:
                 limit=limit,
                 policy_profile=profile,
             )
-        if self._sdk_client is not None:
-            return self._call_sdk(
-                lambda sdk: sdk.export_segments(
-                    user_id=user_id,
-                    as_of=as_of,
-                    offset=offset,
-                    limit=limit,
-                    policy_profile=profile,
+
+        def _legacy_segs() -> dict[str, Any]:
+            if self._sdk_client is not None:
+                return self._call_sdk(
+                    lambda sdk: sdk.export_segments(
+                        user_id=user_id,
+                        as_of=as_of,
+                        offset=offset,
+                        limit=limit,
+                        policy_profile=profile,
+                    )
                 )
+            body: dict[str, Any] = {
+                "user_id": user_id,
+                "offset": int(offset),
+                "limit": int(limit),
+            }
+            if as_of is not None:
+                body["as_of"] = as_of
+            return self._http_request(
+                "POST",
+                "/v1/export/segments",
+                payload=body,
+                extra_headers={"X-MRMem-Policy-Profile": profile},
             )
-        body: dict[str, Any] = {
-            "user_id": user_id,
-            "offset": int(offset),
-            "limit": int(limit),
-        }
-        if as_of is not None:
-            body["as_of"] = as_of
-        return self._http_request(
-            "POST",
-            "/v1/export/segments",
-            payload=body,
-            extra_headers={"X-MRMem-Policy-Profile": profile},
+
+        return self._run_with_truespan_fallback(
+            _legacy_segs,
+            lambda: truespan_export_segments(
+                self._http_request,
+                user_id=user_id,
+                as_of=as_of,
+                offset=offset,
+                limit=limit,
+            ),
         )
 
     def export_evidence(
@@ -452,6 +561,7 @@ class MrMemService:
         expected_fingerprint: str | None = None,
         policy_profile: str | None = None,
     ) -> dict[str, Any]:
+        self._remember_user(user_id)
         profile = policy_profile or self.policy_profile
         if self._injected_client is not None:
             return self._injected_client.export_evidence(
@@ -464,38 +574,54 @@ class MrMemService:
                 expected_fingerprint=expected_fingerprint,
                 policy_profile=profile,
             )
-        if self._sdk_client is not None:
-            return self._call_sdk(
-                lambda sdk: sdk.export_evidence(
-                    user_id=user_id,
-                    as_of=as_of,
-                    record_ids=record_ids,
-                    expected_fingerprints=expected_fingerprints,
-                    memory_id=memory_id,
-                    ref_index=ref_index,
-                    expected_fingerprint=expected_fingerprint,
-                    policy_profile=profile,
+
+        def _legacy_ev() -> dict[str, Any]:
+            if self._sdk_client is not None:
+                return self._call_sdk(
+                    lambda sdk: sdk.export_evidence(
+                        user_id=user_id,
+                        as_of=as_of,
+                        record_ids=record_ids,
+                        expected_fingerprints=expected_fingerprints,
+                        memory_id=memory_id,
+                        ref_index=ref_index,
+                        expected_fingerprint=expected_fingerprint,
+                        policy_profile=profile,
+                    )
                 )
+            body: dict[str, Any] = {"user_id": user_id}
+            if as_of is not None:
+                body["as_of"] = as_of
+            if record_ids is not None:
+                body["record_ids"] = list(record_ids)
+                if expected_fingerprints is not None:
+                    body["expected_fingerprints"] = dict(expected_fingerprints)
+            else:
+                if memory_id is not None:
+                    body["memory_id"] = memory_id
+                if ref_index is not None:
+                    body["ref_index"] = int(ref_index)
+                if expected_fingerprint is not None:
+                    body["expected_fingerprint"] = expected_fingerprint
+            return self._http_request(
+                "POST",
+                "/v1/export/evidence",
+                payload=body,
+                extra_headers={"X-MRMem-Policy-Profile": profile},
             )
-        body: dict[str, Any] = {"user_id": user_id}
-        if as_of is not None:
-            body["as_of"] = as_of
-        if record_ids is not None:
-            body["record_ids"] = list(record_ids)
-            if expected_fingerprints is not None:
-                body["expected_fingerprints"] = dict(expected_fingerprints)
-        else:
-            if memory_id is not None:
-                body["memory_id"] = memory_id
-            if ref_index is not None:
-                body["ref_index"] = int(ref_index)
-            if expected_fingerprint is not None:
-                body["expected_fingerprint"] = expected_fingerprint
-        return self._http_request(
-            "POST",
-            "/v1/export/evidence",
-            payload=body,
-            extra_headers={"X-MRMem-Policy-Profile": profile},
+
+        return self._run_with_truespan_fallback(
+            _legacy_ev,
+            lambda: truespan_export_evidence(
+                self._http_request,
+                user_id=user_id,
+                as_of=as_of,
+                record_ids=record_ids,
+                expected_fingerprints=expected_fingerprints,
+                memory_id=memory_id,
+                ref_index=ref_index,
+                expected_fingerprint=expected_fingerprint,
+            ),
         )
 
     def export_all_memories(

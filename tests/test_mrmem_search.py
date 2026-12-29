@@ -222,6 +222,161 @@ class SearchTests(unittest.TestCase):
                 gate_mod._run_ruff()
             self.assertNotEqual(ctx.exception.code, 0)
 
+    def test_truespan_v41_only_server_fallback_for_add_flush_search_and_export(self):
+        """When connected to MR-Mem @ 3ace544 (Gen-1 routes retired -> 404),
+        MrMemService transparently bridges onto /v1/memory/*."""
+        from atlas.backends.mrmem_full import MrMemFull
+
+        seen_paths: list[str] = []
+        blocks: list[dict] = []
+        spans: list[dict] = []
+
+        class TrueSpanOnlyHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _reply(self, code: int, payload: dict):
+                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path == "/health":
+                    return self._reply(200, {"status": "ok", "engine_mode": "truespan_v41"})
+                return self._reply(404, {"error": "not found"})
+
+            def do_POST(self):
+                seen_paths.append(self.path)
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.path == "/v1/memory/add":
+                    prop_items = (body.get("inline_proposal") or {}).get("items") or []
+                    touched = []
+                    for idx, msg in enumerate(body["messages"], start=1):
+                        sid = f"M{len(spans) + 1}.1"
+                        gid = f"N{len(blocks) + 1}"
+                        spans.append(
+                            {
+                                "span_id": sid,
+                                "session_id": body["session_id"],
+                                "role": msg.get("role", "user"),
+                                "timestamp": "2026-12-26T02:30:00Z",
+                                "time_given": "timestamp" in msg,
+                                "full_text": msg["content"],
+                            }
+                        )
+                        p_it = prop_items[idx - 1] if idx - 1 < len(prop_items) else {}
+                        blocks.append(
+                            {
+                                "global_id": gid,
+                                "session_id": body["session_id"],
+                                "text": p_it.get("text") or msg["content"],
+                                "timestamp": "2026-12-26T02:30:00Z",
+                                "occurred_at_hint": p_it.get("occurred_at_hint"),
+                                "standing": bool(p_it.get("standing", False)),
+                                "facets": [],
+                                "spans": [sid],
+                                "after": [f"N{len(blocks)}"] if idx > 1 else [],
+                                "updates": [],
+                                "updated_by": [],
+                                "contradicts": [],
+                                "contradicted_by": [],
+                            }
+                        )
+                        touched.append(gid)
+                    return self._reply(
+                        200,
+                        {"status": "committed", "window_id": "W1", "touched_ids": touched},
+                    )
+                if self.path == "/v1/memory/sleep":
+                    return self._reply(200, {"status": "ok", "healthy": True})
+                if self.path == "/v1/memory/export_timeline":
+                    return self._reply(
+                        200,
+                        {
+                            "engine_mode": "truespan_v41",
+                            "blocks": blocks,
+                            "spans": spans,
+                            "stretches": [
+                                {
+                                    "stretch_id": "ST_1",
+                                    "member_sb_ids": [b["global_id"] for b in blocks],
+                                    "session_ids": ["s-ts"],
+                                    "stretch_summary": "TrueSpan timeline arc",
+                                }
+                            ]
+                            if blocks
+                            else [],
+                        },
+                    )
+                if self.path == "/v1/memory/search":
+                    return self._reply(
+                        200,
+                        {
+                            "engine_mode": "truespan_v41",
+                            "summaries": [
+                                {"global_id": b["global_id"], "text": b["text"], "z_score": 6.5}
+                                for b in blocks
+                            ],
+                            "spans": spans,
+                        },
+                    )
+                return self._reply(404, {"error": "not found"})
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), TrueSpanOnlyHandler) as srv:
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            svc = MrMemService(f"http://127.0.0.1:{srv.server_port}", token="ts-tok")
+            svc._sdk_client = None
+            try:
+                # First call without health() hits 404 on /add once, then switches to TrueSpan
+                add_res = svc.add(
+                    user_id="u-ts",
+                    session_id="s-ts",
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": "首条 TrueSpan 原生迁移消息验证导出与检索闭环。",
+                            "timestamp": "2026-12-26T10:30:00+08:00",
+                        },
+                        {
+                            "role": "assistant",
+                            "content": "第二条链式消息形成关系边与会话演化弧段。",
+                            "timestamp": "2026-12-26T10:31:00+08:00",
+                        },
+                    ],
+                )
+                self.assertEqual(add_res["touched_ids"], ["N1", "N2"])
+                self.assertIn("/v1/memory/add", seen_paths)
+
+                fl = svc.flush(user_id=None)
+                self.assertTrue(fl["ok"])
+
+                full = MrMemFull("u-ts", svc)
+                ov = full.overview({})
+                self.assertEqual(ov["memory_count"], 2)
+                self.assertEqual(ov["segment_count"], 1)
+
+                gr = full.graph({})
+                self.assertTrue(gr["available"])
+                self.assertEqual(len(gr["nodes"]), 2)
+                self.assertGreaterEqual(len(gr["edges"]), 1)
+
+                fp0 = ov["items"][0]["evidence"][0]["fingerprint"]
+                ev = full.evidence({"id": "N1", "index": "0", "fingerprint": fp0})
+                self.assertIn("TrueSpan 原生迁移", ev["quote"])
+                with self.assertRaises(ValueError):
+                    full.evidence({"id": "N1", "index": "0", "fingerprint": "sha256:stale"})
+
+                sr = full.search({"q": "TrueSpan"})
+                self.assertGreaterEqual(len(sr["items"]), 1)
+                self.assertIn("N1", sr["items"][0]["memory_ids"])
+            finally:
+                srv.shutdown()
+                th.join()
+
 
 if __name__ == "__main__":
     unittest.main()
